@@ -1,0 +1,2 @@
+# Patch context prefixes are diff syntax, not source indentation.
+tools/patches/*.patch -whitespace
