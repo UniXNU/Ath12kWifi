@@ -192,7 +192,7 @@ static void power_and_scan_ordering(struct net_device *dev) {
   assert(radio.pending && ui.operation == NW_CONTROL_SCAN_REQUEST); /* Scan cannot replace the power vote. */
   nw_mainline_run(); assert(netif_running(dev) && !radio.pending && radio.enabled);
   assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST); /* No user daemon has connected yet. */
-  assert(!nw_wifi_scan(NULL, 0)); ticks += 12001; nw_mainline_run();
+  assert(!nw_wifi_scan(NULL, 0)); ticks += 20001; nw_mainline_run();
   assert(!scan_waiting && !ui.operation && scan_completions == 1);
   nw_wifi_disconnect(); assert(!nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
   nw_mainline_run(); assert(scan_completions == 2); /* Scan cannot replace a queued disconnect either. */
@@ -245,17 +245,17 @@ static void scan_frequencies_reach_the_supplicant(void) {
   const u8 *frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
   assert(frequencies && length == 8 && get_unaligned_le32(frequencies) == 2437 && get_unaligned_le32(frequencies + 4) == 5180);
   assert(!sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length));
-  ticks += 12001; nw_mainline_run();
+  ticks += 20001; nw_mainline_run();
   const u8 name[] = "hidden";
   assert(!nw_wifi_scan_frequencies(name, 6, two, 1)); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
   frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
   assert(frequencies && length == 4 && get_unaligned_le32(frequencies) == 2437);
   const u8 *ssid = sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length); assert(ssid && length == 6 && !memcmp(ssid, name, 6));
-  ticks += 12001; nw_mainline_run();
+  ticks += 20001; nw_mainline_run();
   /* A plain scan names no channel; more channels than the request holds are refused, the caller scans every band instead. */
   assert(!nw_wifi_scan(NULL, 0)); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
   assert(!sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length));
-  ticks += 12001; nw_mainline_run();
+  ticks += 20001; nw_mainline_run();
   u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
   assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
   assert(nw_wifi_scan_frequencies(NULL, 0, NULL, 1) == -EINVAL);

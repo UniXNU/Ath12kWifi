@@ -120,3 +120,7 @@ On sheng with 24A446, device checks cover Wi-Fi toggling, SSID scanning,
 WPA2 association, DHCP, traffic and join-result delivery. Current device
 checks pending: cancellation/timeout completion, runtime signal display,
 Data firmware startup, throughput, jitter and heat.
+
+## Regulatory and BDF integration draft
+
+The regulatory patch keeps per-radio frequency ranges. BDF downloads report their result and attempt board.bin after ELF BDF rejection; a firmware reset or lost QMI transport can still prevent fallback. Country and bounded Wi-Fi diagnostics are exported for board consumers. Run `python3 tools/test-reg-range.py` and the existing control/runtime checks. Firmware selection belongs to the board repository.
