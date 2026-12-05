@@ -89,7 +89,7 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
     struct ieee80211_supported_band *supported = wiphy->bands[band];
     if (!supported) continue;
     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
-    if (freq_bytes) continue;
+    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;
     for (unsigned i = 0; i < supported->n_channels; i++)
       if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
         request->req.channels[request->req.n_channels++] = &supported->channels[i];
