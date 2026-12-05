@@ -120,3 +120,23 @@ On sheng with 24A446, device checks cover Wi-Fi toggling, SSID scanning,
 WPA2 association, DHCP, traffic and join-result delivery. Current device
 checks pending: cancellation/timeout completion, runtime signal display,
 Data firmware startup, throughput, jitter and heat.
+
+## Bank-profile teardown after wake
+
+`tools/patches/ath12k-dp-bank-profile-null.patch` guards bank-profile access
+under `tx_bank_lock`. Allocation lookup rejects a missing table; release
+ignores a missing table, an out-of-range bank ID and a zero reference count.
+Teardown clears the pointer and count while holding the same lock. The patch
+is applied to the generated pinned Linux copy and recorded with input/output
+hashes by `tools/apply-ath12k-patches.py`; the imported source remains intact.
+
+A saved sheng macOS 27.3 sc1 test completed a 709-second sleep and wake without
+the prior `ath12k_dp_tx_put_bank_profile` NULL dereference during en0 close.
+The interface rejoined after an approximately 14-second DHCP window. This
+single scenario does not qualify every suspend/teardown interleaving.
+
+Run `python3 tools/test-bank-profiles.py` after the locked inputs are present.
+It applies the production patch to the pinned dp.c in a temporary directory
+and exercises the actual release/teardown bodies under ASan/UBSan. It neither
+runs a radio nor changes source pins. Run the ordinary runtime and export
+checks for integration; hardware wake/rejoin remains a separate test.

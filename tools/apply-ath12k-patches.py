@@ -10,7 +10,8 @@ tree = root / "out/ath12k-src"
 subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
 records = []
 patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
-           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"])]
+           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
+           ("ath12k-dp-bank-profile-null.patch", ["dp.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}
