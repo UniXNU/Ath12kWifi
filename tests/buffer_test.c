@@ -471,10 +471,13 @@ static void dma_pool_reuse(void) {
   void *rx_head = rx->head; kfree_skb(rx);
   rx = __dev_alloc_skb(4096, GFP_ATOMIC); assert(rx && rx->head == rx_head);
   kfree_skb(rx);
-  /* The driver's receive buffer (2048 bytes, 128 of alignment room, 32 reserved) takes one 4096-byte page. */
-  rx = __dev_alloc_skb(2048 + 128, GFP_ATOMIC); assert(rx && skb_shinfo(rx)->owner.allocation_size == 4096);
+  /* The driver's receive buffer (2048 bytes, 128 of alignment room, 32 reserved = 2208) takes the 2560-byte class. */
+  rx = __dev_alloc_skb(2048 + 128, GFP_ATOMIC); assert(rx && skb_shinfo(rx)->owner.allocation_size == 2560);
+  void *rx2560_head = rx->head; assert(virt_to_head_page(rx2560_head) == &skb_shinfo(rx)->owner);
+  kfree_skb(rx); assert(!virt_to_head_page(rx2560_head));
+  rx = __dev_alloc_skb(2048 + 128, GFP_ATOMIC); assert(rx && rx->head == rx2560_head && virt_to_head_page(rx2560_head));
   kfree_skb(rx); nw_wifi_buffer_pool_configure(0);
-  puts("DMA RX classes: 4096-byte receive buffer plus headroom fits 8192 bytes, a 2048-byte one fits 4096, metadata stays in heap memory and allocations are reused");
+  puts("DMA RX classes: 4096-byte receive buffer plus headroom fits 8192 bytes, a 2048-byte one fits 2560, metadata stays in heap memory and allocations are reused");
   nw_wifi_buffer_pool_configure(2048); /* room for one cached 1500-byte packet buffer */
   struct nw_buffer_stats before, after; nw_wifi_buffer_stats_get(&before);
   void *first_head = NULL;

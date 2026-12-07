@@ -1,0 +1,65 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -159,6 +159,8 @@
+ 		.min_len = sizeof(struct ath12k_wmi_mgmt_rx_params) },
+ 	[WMI_TAG_MGMT_TX_COMPL_EVENT] = {
+ 		.min_len = sizeof(struct wmi_mgmt_tx_compl_event) },
++	[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT] = {
++		.min_len = 3 * sizeof(__le32) },
+ 	[WMI_TAG_SCAN_EVENT] = {
+ 		.min_len = sizeof(struct wmi_scan_event) },
+ 	[WMI_TAG_PEER_STA_KICKOUT_EVENT] = {
+@@ -7355,7 +7357,43 @@
+ exit:
+ 	rcu_read_unlock();
+ }
++
++/* Data frames sent through WMI_MGMT_TX_SEND during an offchan-data ROC (AWDL on the P2P device) may complete on
++ * WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID {desc_id, status, pdev_id}; complete them like mgmt frames so the skb and
++ * its txmgmt idr slot are released. */
++static void ath12k_offchan_data_tx_compl_event(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	extern void nw_awdl_mon_dbg(u32 idx, u32 val);
++	const struct {
++		__le32 desc_id;
++		__le32 status;
++		__le32 pdev_id;
++	} __packed *ev;
++	const void **tb;
++	struct ath12k *ar;
+ 
++	nw_awdl_mon_dbg(36, 1);
++	tb = ath12k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
++	if (IS_ERR(tb)) {
++		ath12k_warn(ab, "failed to parse offchan data tx compl tlv: %ld\n", PTR_ERR(tb));
++		return;
++	}
++	ev = tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT];
++	if (!ev) {
++		ath12k_warn(ab, "failed to fetch offchan data tx compl ev\n");
++		kfree(tb);
++		return;
++	}
++
++	rcu_read_lock();
++	ar = ath12k_mac_get_ar_by_pdev_id(ab, le32_to_cpu(ev->pdev_id));
++	if (!ar || wmi_process_mgmt_tx_comp(ar, le32_to_cpu(ev->desc_id),
++					    le32_to_cpu(ev->status), 0))
++		nw_awdl_mon_dbg(37, 1);
++	rcu_read_unlock();
++	kfree(tb);
++}
++
+ static struct ath12k *ath12k_get_ar_on_scan_state(struct ath12k_base *ab,
+ 						  u32 vdev_id,
+ 						  enum ath12k_scan_state state)
+@@ -9908,6 +9946,9 @@
+ 		return;
+ 	case WMI_MGMT_TX_COMPLETION_EVENTID:
+ 		ath12k_mgmt_tx_compl_event(ab, skb);
++		break;
++	case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:
++		ath12k_offchan_data_tx_compl_event(ab, skb);
+ 		break;
+ 	case WMI_SCAN_EVENTID:
+ 		ath12k_scan_event(ab, skb);

@@ -55,8 +55,8 @@ shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)
     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     "adapter_sha256": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
                        for path in [*sorted((root / "userspace").rglob("*.[ch]")),
-                                    root / "userspace/supplicant.config", root / "include/nw_control.h",
-                                    root / "src/nw_control_wire.c"]},
+                                    root / "userspace/supplicant.config", root / "include/nw_abi.h",
+                                    root / "include/nw_control.h", root / "src/nw_control_wire.c"]},
     "command": command,
     "prepare_script_sha256": hashlib.sha256((root / "tools/prepare-supplicant.py").read_bytes()).hexdigest(),
 }, indent=2) + "\n")

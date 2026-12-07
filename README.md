@@ -56,6 +56,13 @@ hardware offload handles ordinary traffic.
   uncached pays that cost for packet bytes alone.
 - mac80211 supplies aggregation, reordering, FQ and AQL. IFF_NO_QUEUE
   enters its scheduler directly; bounded fallback queues retain busy frames.
+- mac80211 is staged unmodified except `tx.c` and `iface.c`:
+  `tools/patches/mac80211-awdl-p2p-device-data.patch` lets `tx.c` send data
+  frames from the P2P device without an associated station (AWDL unicast), as
+  it already does for OCB; `tools/patches/mac80211-awdl-p2p-device-macaddr.patch`
+  lets `iface.c` apply `params->macaddr` when creating a P2P device so firmware
+  uses awdl0's MAC for RX/ACK; `out/mac80211/source.json` records the patches
+  and the input and output hashes.
 - NAPI rotates through contexts with a 256-packet/2 ms budget. Work dispatch
   has a 64-item/2 ms budget, with bottom-half priority and ordinary-work fairness.
 - MSI delivery wakes the worker; `nw_wifi_wait_ms` supplies timer deadlines.
@@ -109,6 +116,7 @@ and packages it. The consuming kernel build compiles the production manifest.
 | Native cfg80211 command mapping | `python3 tools/test-cfg80211-control.py` |
 | Buffers, scheduling and locks | `python3 tools/test-buffers.py`, `python3 tools/test-runtime.py`, `python3 tools/test-locks.py` |
 | Crypto and notification encoding | `python3 tools/test-crypto.py --kernel`, `python3 tools/test-wireless-events.py` |
+| Multi-VDEV P2P/AWDL, ROC and Action-frame TX/RX | `python3 tools/test-p2p-awdl.py` |
 | Exact production objects and XNU imports | `python3 tools/check-mainline-link.py --build-report FILE --kernel FILE` |
 
 Host fixtures use ASan/UBSan with simulated radio operations. The lifecycle
@@ -120,3 +128,6 @@ On sheng with 24A446, device checks cover Wi-Fi toggling, SSID scanning,
 WPA2 association, DHCP, traffic and join-result delivery. Current device
 checks pending: cancellation/timeout completion, runtime signal display,
 Data firmware startup, throughput, jitter and heat.
+## Multi-VDEV P2P / AWDL foundation
+
+`include/nw_p2p_awdl.h` and `src/nw_p2p_awdl.c` provide clean-room WCN7850 multi-VDEV lifecycle helpers (up to 4 VDEVs matching `config->num_vdevs = 4`, with distinct locally-administered MAC derivation and STA-coex gating), an off-channel Remain-On-Channel (ROC) state machine for AWDL social/data channels (6 / 44 / 149) with STA scan/roam/sleep preemption, and an Apple AWDL Vendor-Specific Action frame (`0x7F`, OUI `00:17:F2`, type `0x08`) TX builder and RX classifier/ring hook (`tools/patches/ath12k-awdl-mgmt-rx-hook.patch`). The RX hook and ROC engine are idle/disabled by default so single-STA `en0` behavior is unchanged. Run `python3 tools/test-p2p-awdl.py` and `python3 tools/test-mainline-runtime.py`.

@@ -17,24 +17,52 @@ bool qdisc_all_tx_empty(const struct net_device *dev) { return __atomic_load_n(&
 /* ---- packet buffers: reference-counted DMA storage and private skb metadata ---- */
 static struct nw_buffer_stats buffer_stats;
 #define BUFFER_ADD(field, n) __atomic_fetch_add(&buffer_stats.field, (u64)(n), __ATOMIC_RELAXED)
-/* A DMA allocation holds packet bytes only (its metadata is a heap object), so
- * the classes are whole powers of two: a 2048-byte receive buffer with its
- * headroom takes one 4096-byte page of the window. */
-static const unsigned pool_capacity[] = { 256, 512, 1024, 2048, 4096, 8192 };
+/* A DMA allocation holds packet bytes only (its metadata is a heap object).
+ * The 2560-byte class fits ath12k's 2048 + 128 + 32 receive buffer without
+ * rounding up to 4096 bytes, saving 37.5% of the DMA window across 4096 RXDMA
+ * buffers while keeping alignment at 64 bytes. */
+static const unsigned pool_capacity[] = { 256, 512, 1024, 2048, 2560, 4096, 8192 };
+#define SKB_POOL_MAX 2048u
 static struct page *pool[ARRAY_SIZE(pool_capacity)];
+static struct sk_buff *skb_pool;
+static unsigned skb_pool_count;
 static spinlock_t pool_lock;
 static size_t pool_limit;
+static struct rb_root pages = RB_ROOT;
+static int pages_lock;
+static void page_tree_lock(void) { while (__atomic_exchange_n(&pages_lock, 1, __ATOMIC_ACQUIRE)) cpu_relax(); }
+static void page_tree_unlock(void) { __atomic_store_n(&pages_lock, 0, __ATOMIC_RELEASE); }
 static int pool_bin(size_t length) {
   for (unsigned i = 0; i < ARRAY_SIZE(pool_capacity); i++) if (length == pool_capacity[i]) return i;
   return -1;
 }
+static struct sk_buff *skb_struct_alloc(int zero) {
+  struct sk_buff *s = NULL;
+  spin_lock(&pool_lock);
+  if (skb_pool) { s = skb_pool; skb_pool = s->next; skb_pool_count--; }
+  spin_unlock(&pool_lock);
+  if (s) { if (zero) memset(s, 0, sizeof(*s)); return s; }
+  return lx_alloc(sizeof(*s), zero);
+}
+static void skb_struct_free(struct sk_buff *s) {
+  if (!s) return;
+  bool cached = false;
+  spin_lock(&pool_lock);
+  if (pool_limit && skb_pool_count < SKB_POOL_MAX) {
+    s->next = skb_pool; skb_pool = s; skb_pool_count++; cached = true;
+  }
+  spin_unlock(&pool_lock);
+  if (!cached) lx_free(s);
+}
 static void page_free_allocation(struct page *page) {
+  page_tree_lock(); rb_erase(&page->node, &pages); page_tree_unlock();
   lx_plat->dma_free(page->allocation_size, page->address, page->bus);
   BUFFER_ADD(dma_frees, 1); BUFFER_ADD(live_dma, -1);
   lx_free(container_of(page, struct skb_shared_info, owner));
 }
 void nw_wifi_buffer_pool_trim(void) {
   struct page *discard = NULL;
+  struct sk_buff *discard_skb = NULL;
   spin_lock(&pool_lock);
   for (unsigned i = 0; i < ARRAY_SIZE(pool); i++) {
     while (pool[i]) {
@@ -43,12 +71,15 @@ void nw_wifi_buffer_pool_trim(void) {
       page->pool_next = discard; discard = page;
     }
   }
+  discard_skb = skb_pool; skb_pool = NULL; skb_pool_count = 0;
   spin_unlock(&pool_lock);
   while (discard) { struct page *next = discard->pool_next; page_free_allocation(discard); discard = next; }
+  while (discard_skb) { struct sk_buff *next = discard_skb->next; lx_free(discard_skb); discard_skb = next; }
 }
 void nw_wifi_buffer_pool_configure(size_t maximum_bytes) {
   spin_lock(&pool_lock); pool_limit = maximum_bytes;
-  bool trim = buffer_stats.pool_cached_bytes > maximum_bytes; spin_unlock(&pool_lock);
+  bool trim = buffer_stats.pool_cached_bytes > maximum_bytes || (!maximum_bytes && skb_pool_count != 0);
+  spin_unlock(&pool_lock);
   if (trim) nw_wifi_buffer_pool_trim();
 }
 static bool page_cache(struct page *page) {
@@ -61,10 +92,6 @@ static bool page_cache(struct page *page) {
   }
   spin_unlock(&pool_lock); return cached;
 }
-static struct rb_root pages = RB_ROOT;
-static int pages_lock;
-static void page_tree_lock(void) { while (__atomic_exchange_n(&pages_lock, 1, __ATOMIC_ACQUIRE)) cpu_relax(); }
-static void page_tree_unlock(void) { __atomic_store_n(&pages_lock, 0, __ATOMIC_RELEASE); }
 static void page_register(struct page *page) {
   page_tree_lock();
   struct rb_node **slot = &pages.rb_node, *parent = NULL;
@@ -83,14 +110,13 @@ struct page *virt_to_head_page(const void *address) {
     struct page *page = rb_entry(node, struct page, node); uintptr_t start = (uintptr_t)page->address;
     if (value < start) node = node->rb_left;
     else if (value - start >= page->allocation_size) node = node->rb_right;
-    else { result = page; break; }
+    else { result = __atomic_load_n(&page->references, __ATOMIC_ACQUIRE) ? page : NULL; break; }
   }
   page_tree_unlock(); return result;
 }
 void get_page(struct page *page) { BUG_ON(!page); __atomic_fetch_add(&page->references, 1u, __ATOMIC_RELAXED); }
 void put_page(struct page *page) {
   if (!page || __atomic_fetch_sub(&page->references, 1u, __ATOMIC_ACQ_REL) != 1) return;
-  page_tree_lock(); rb_erase(&page->node, &pages); page_tree_unlock();
   if (!page_cache(page)) page_free_allocation(page);
 }
 void nw_wifi_buffer_stats_get(struct nw_buffer_stats *out) {
@@ -137,15 +163,19 @@ static struct skb_shared_info *buffer_alloc(unsigned int size, u8 **head, u8 **e
     }
     if (!b) { lx_free(sh); BUFFER_ADD(allocation_failures, 1); return 0; }
   }
-  memset(sh, 0, offsetof(struct skb_shared_info, frags)); sh->dataref = 1;
-  sh->owner.address = b; sh->owner.length = size; sh->owner.allocation_size = size;
-  sh->owner.bus = bus; sh->owner.references = 1; page_register(&sh->owner);
+  memset(sh, 0, offsetof(struct skb_shared_info, owner)); sh->dataref = 1;
   if (!reused) {
+    memset(&sh->owner, 0, sizeof(sh->owner));
+    sh->owner.address = b; sh->owner.length = size; sh->owner.allocation_size = size;
+    sh->owner.bus = bus; sh->owner.references = 1; page_register(&sh->owner);
     BUFFER_ADD(dma_allocations, 1);
     u64 live = BUFFER_ADD(live_dma, 1) + 1;
     u64 peak = __atomic_load_n(&buffer_stats.peak_dma, __ATOMIC_RELAXED);
     while (live > peak && !__atomic_compare_exchange_n(&buffer_stats.peak_dma, &peak, live, 1,
                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+  } else {
+    sh->owner.pool_next = NULL;
+    __atomic_store_n(&sh->owner.references, 1u, __ATOMIC_RELEASE);
   }
   *head = b; *end = b + size; return sh;
 }
@@ -157,10 +187,10 @@ static void buffer_release(struct skb_shared_info *sh) {
   put_page(&sh->owner);
 }
 struct sk_buff *alloc_skb(unsigned int size, gfp_t f) {
-  (void)f; struct sk_buff *s = lx_alloc(sizeof *s, 1);
+  (void)f; struct sk_buff *s = skb_struct_alloc(1);
   if (!s) { BUFFER_ADD(allocation_failures, 1); return 0; }
   u8 *b; s->shared = buffer_alloc(size, &b, &s->end);
-  if (!s->shared) { lx_free(s); return 0; }
+  if (!s->shared) { skb_struct_free(s); return 0; }
   s->head = s->data = s->tail = b; s->truesize = (u32)(s->end - b + sizeof(*s) + sizeof(struct skb_shared_info));
   s->users = 1; s->mac_header = (u16)~0u; s->head_frag = true;
   BUFFER_ADD(skb_allocations, 1); return s;
@@ -170,7 +200,7 @@ void kfree_skb(struct sk_buff *s) {
   if (!s) return;
   if (__atomic_fetch_sub(&s->users, 1u, __ATOMIC_ACQ_REL) != 1) return;
   skb_orphan(s);
-  buffer_release(s->shared); lx_free(s); BUFFER_ADD(skb_frees, 1);
+  buffer_release(s->shared); skb_struct_free(s); BUFFER_ADD(skb_frees, 1);
 }
 void kfree_skb_list(struct sk_buff *s) {
   while (s) { struct sk_buff *next = s->next; kfree_skb(s); s = next; }
@@ -233,7 +263,7 @@ struct sk_buff *skb_copy(const struct sk_buff *s, gfp_t f) {
   return skb_copy_expand(s, skb_headroom(s), skb_tailroom(s), f);
 }
 struct sk_buff *skb_clone(struct sk_buff *s, gfp_t f) {
-  (void)f; struct sk_buff *n = lx_alloc(sizeof *n, 0);
+  (void)f; struct sk_buff *n = skb_struct_alloc(0);
   if (!n) { BUFFER_ADD(allocation_failures, 1); return 0; }
   *n = *s; n->next = n->prev = 0; n->users = 1;
   n->sk = NULL; n->destructor = NULL; n->wifi_acked_valid = n->wifi_acked = false;
@@ -243,9 +273,9 @@ struct sk_buff *skb_clone(struct sk_buff *s, gfp_t f) {
 }
 struct sk_buff *skb_copy_expand(const struct sk_buff *s, int h, int t, gfp_t f) {
   (void)f; if (h < 0 || t < 0) return 0;
-  struct sk_buff *n = lx_alloc(sizeof *n, 0);
+  struct sk_buff *n = skb_struct_alloc(0);
   if (!n) { BUFFER_ADD(allocation_failures, 1); return 0; }
-  if (copy_layout(s, h, t, n)) { lx_free(n); return 0; }
+  if (copy_layout(s, h, t, n)) { skb_struct_free(n); return 0; }
   n->next = n->prev = 0; n->users = 1; n->sk = NULL; n->destructor = NULL;
   n->wifi_acked_valid = n->wifi_acked = false;
   BUFFER_ADD(skb_allocations, 1); return n;
@@ -484,17 +514,24 @@ gro_result_t napi_gro_receive(struct napi_struct *n, struct sk_buff *skb) {
   list_add_tail(&skb->list, &n->rx_list); return GRO_NORMAL;
 }
 static void napi_run(struct work_struct *w) {
-  (void)w; unsigned budget = 256, start = g_napi_cursor;
-  u64 deadline = lx_now_ms() + 2;
-  for (unsigned offset = 0; offset < 16 && budget && lx_now_ms() < deadline; offset++) {
-    unsigned i = (start + offset) % 16; struct napi_struct *n = g_napi[i];
-    g_napi_cursor = (i + 1) % 16;
-    if (!n || !__atomic_load_n(&n->enabled, __ATOMIC_ACQUIRE) || !__atomic_load_n(&n->scheduled, __ATOMIC_ACQUIRE)) continue;
-    __atomic_store_n(&n->polling, 1, __ATOMIC_RELEASE);
-    int weight = min((unsigned)n->weight, budget), done = n->poll(n, weight);
-    netif_receive_skb_list(&n->rx_list);
-    __atomic_store_n(&n->polling, 0, __ATOMIC_RELEASE);
-    if (done > 0) budget -= min((unsigned)done, (unsigned)weight);
+  (void)w; unsigned budget = 1024;
+  u64 started = lx_now_ns();
+  while (budget && lx_now_ns() - started < 4000000ULL) {
+    unsigned start = g_napi_cursor, progressed = 0;
+    for (unsigned offset = 0; offset < 16 && budget && lx_now_ns() - started < 4000000ULL; offset++) {
+      unsigned i = (start + offset) % 16; struct napi_struct *n = g_napi[i];
+      g_napi_cursor = (i + 1) % 16;
+      if (!n || !__atomic_load_n(&n->enabled, __ATOMIC_ACQUIRE) || !__atomic_load_n(&n->scheduled, __ATOMIC_ACQUIRE)) continue;
+      __atomic_store_n(&n->polling, 1, __ATOMIC_RELEASE);
+      int weight = min((unsigned)n->weight, budget), done = n->poll(n, weight);
+      netif_receive_skb_list(&n->rx_list);
+      __atomic_store_n(&n->polling, 0, __ATOMIC_RELEASE);
+      if (done > 0) {
+        unsigned consumed = min((unsigned)done, (unsigned)weight);
+        budget -= consumed; progressed += consumed;
+      }
+    }
+    if (!progressed) break;
   }
   for (unsigned i = 0; i < 16; i++) if (g_napi[i] && g_napi[i]->enabled && g_napi[i]->scheduled) {
     queue_work(system_bh_wq, &g_napi_work); break;

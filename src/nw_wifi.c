@@ -7,6 +7,7 @@
 #include "nw_mhi.h"
 #include "nw_qrtr.h"
 #include "nw_mainline.h"
+#include "nw_awdl_bridge.h"
 #include "nw_wifi.h"
 #include "nw_board.h"
 #include "nw_events.h"
@@ -232,12 +233,28 @@ void nw_wifi_irq_pending(uint32_t vectors) {
   }
 }
 unsigned nw_wifi_wait_ms(unsigned maximum) {
-  return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
+  if (nw_mainline_pending() || nw_wifi_control_pending()) return 0;
+  unsigned bounded = nw_mainline_next_wait_ms(maximum);
+  return bounded == 0 ? 0 : lx_next_wait_ms(bounded);
 }
 void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
+static void sync_awdl_country(void) {
+  if (!g_hw) return;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  struct wiphy *wiphy = g_hw->wiphy;
+  if (!ar || !wiphy) return;
+  const struct ieee80211_regdomain *rd = rcu_dereference_rtnl(wiphy->regd);
+  const char *src = (rd && rd->alpha2[0] >= 'A' && rd->alpha2[0] <= 'Z' && rd->alpha2[1] >= 'A' && rd->alpha2[1] <= 'Z')
+                        ? rd->alpha2
+                        : ((ar->alpha2[0] >= 'A' && ar->alpha2[0] <= 'Z' && ar->alpha2[1] >= 'A' && ar->alpha2[1] <= 'Z')
+                               ? (const char *)ar->alpha2
+                               : NULL);
+  if (src) nw_awdl_bridge_notify_country(src);
+}
+
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
   lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
-  nw_wifi_buffer_pool_configure(1024 * 1024);
+  nw_wifi_buffer_pool_configure(12 * 1024 * 1024);
   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
   int r = nw_mainline_init(); if (r) goto fail;
   r = lx_init_cfg80211_init(); if (r) goto fail;
@@ -290,6 +307,7 @@ int nw_wifi_step(void) {
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;
     char link[128]; nw_wifi_link_state(link, sizeof(link));
+    sync_awdl_country();
     receive_report();
   }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;

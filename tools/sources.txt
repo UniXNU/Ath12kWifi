@@ -12,6 +12,9 @@ src/nw_device.c
 src/nw_drop_reasons.c
 src/nw_events.c
 src/nw_mainline.c
+src/nw_p2p_awdl.c
+src/nw_awdl_proto.c
+src/nw_awdl_bridge.c
 src/nw_fils.c
 src/nw_mhi.c
 src/nw_net.c

@@ -8,6 +8,7 @@
 #include "common/sae.h"
 #endif
 #include "ctrl_iface.h"
+#include "nw_abi.h"
 #include "nw_supplicant_frontend.h"
 
 extern void nw_sheng_report_auth_failure(void *priv);
@@ -137,19 +138,25 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   int result = -1;
   switch (event->header.operation) {
   case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;
-  case NW_CONTROL_DISCONNECT_REQUEST: result = fixed_command(supplicant, "DISCONNECT"); break;
+  case NW_CONTROL_DISCONNECT_REQUEST:
+    /* CoreWiFi/airportd owns network selection; clear the active profile too so
+     * wpa_supplicant never runs autonomous full-band scan retries in standby. */
+    result = (fixed_command(supplicant, "DISCONNECT") ||
+              fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+    break;
   case NW_CONTROL_SCAN_REQUEST: {
     size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
     if (ssid && length && length <= 32) {
       char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
       os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
     } else result = fixed_command(supplicant, "SCAN");
-    /* The channels the UI asked for (at most 32, as the kernel limits them): a scan of every band takes about 16 s on WCN7850,
-     * longer than the UI waits for it. "SCAN freq=" maps the list through the driver's channel table, which this driver does not
-     * report, so the list goes to the manual scan the command just queued (it starts from the event loop, after this returns).
-     * A malformed list scans every band. */
+    /* The channels the UI asked for (at most NW_WIFI_SCAN_FREQUENCIES_MAX, as the kernel limits them): a scan of every band takes
+     * about 16 s on WCN7850, longer than the UI waits for it. "SCAN freq=" maps the list through the driver's channel table, which
+     * this driver does not report, so the list goes to the manual scan the command just queued (it starts from the event loop,
+     * after this returns). A malformed list scans every band. */
     size_t bytes; const u8 *frequencies = nw_control_get(event, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
-    if (!result && frequencies && bytes && bytes % 4 == 0 && bytes / 4 <= 32 && supplicant->scan_req == MANUAL_SCAN_REQ) {
+    if (!result && frequencies && bytes && bytes % 4 == 0 &&
+        bytes / 4 <= NW_WIFI_SCAN_FREQUENCIES_MAX && supplicant->scan_req == MANUAL_SCAN_REQ) {
       int *list = os_calloc(bytes / 4 + 1, sizeof(int));
       if (list) {
         for (size_t i = 0; i < bytes / 4; i++) list[i] = (int)WPA_GET_LE32(frequencies + i * 4);
@@ -162,7 +169,8 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
     uint32_t state;
     if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
       // Radio power does not select a network. Settings/wifid owns selection.
-      result = fixed_command(supplicant, "DISCONNECT");
+      result = (fixed_command(supplicant, "DISCONNECT") ||
+                fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
     break;
   }
   }
