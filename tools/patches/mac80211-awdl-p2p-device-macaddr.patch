@@ -1,0 +1,14 @@
+--- a/iface.c
++++ b/iface.c
+@@ -2222,7 +2222,10 @@
+ 
+ 		sdata->dev = NULL;
+ 		strscpy(sdata->name, name, IFNAMSIZ);
+-		ieee80211_assign_perm_addr(local, wdev->address, type);
++		if (params && is_valid_ether_addr(params->macaddr))
++			ether_addr_copy(wdev->address, params->macaddr);
++		else
++			ieee80211_assign_perm_addr(local, wdev->address, type);
+ 		memcpy(sdata->vif.addr, wdev->address, ETH_ALEN);
+ 		ether_addr_copy(sdata->vif.bss_conf.addr, sdata->vif.addr);
+ 	} else {

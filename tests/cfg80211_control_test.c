@@ -14,6 +14,9 @@ static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static struct cfg80211_internal_bss bss[2];
 static unsigned bss_refs;
 static unsigned registrations, unregistrations, management_frames;
+static unsigned bss_expirations, scans_seen;
+static size_t last_scan_ssids;
+static bool last_scan_ssids_null;
 static struct cfg80211_registered_device *rdev;
 static struct wireless_dev wdev;
 static void *allocate(size_t size) { void *p = malloc(size); if (p) allocations++; return p; }
@@ -94,9 +97,20 @@ struct cfg80211_bss *__cfg80211_get_bss(struct wiphy *wiphy, struct ieee80211_ch
 void cfg80211_put_bss(struct wiphy *wiphy, struct cfg80211_bss *value) {
   assert(wiphy == &rdev->wiphy && value == &bss[0].pub && bss_refs); bss_refs--;
 }
+void cfg80211_bss_expire(struct cfg80211_registered_device *device) {
+  assert(device == rdev && spin_is_locked(&device->bss_lock));
+  bss_expirations++;
+}
 int cfg80211_scan(struct cfg80211_registered_device *device) {
   locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels == 1);
-  assert(rdev->scan_req->req.n_ssids == 1 && rdev->scan_req->req.ssids[0].ssid_len == 3); return 0;
+  last_scan_ssids = rdev->scan_req->req.n_ssids;
+  last_scan_ssids_null = rdev->scan_req->req.ssids == NULL;
+  if (last_scan_ssids)
+    assert(!last_scan_ssids_null && last_scan_ssids == 1 && rdev->scan_req->req.ssids[0].ssid_len == 3);
+  else
+    assert(last_scan_ssids_null);
+  scans_seen++;
+  return 0;
 }
 static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 index, bool pairwise,
   const u8 *address, struct key_params *key) {
@@ -265,16 +279,41 @@ int main(void) {
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
   nw_control_put(&request, NW_CONTROL_ATTR_EAPOL, "\2\3\0\0", 4); nw_control_put_u32(&request, NW_CONTROL_ATTR_ETHERTYPE, ETH_P_PAE);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_NO_ENCRYPT, 1); assert(exchange() == NW_CONTROL_OK && eapols == 1);
-  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 0); assert(exchange() == NW_CONTROL_OK);
+  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 0); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
   ((struct cfg80211_bss_ies *)bss[1].pub.ies)->data[2] = 'z';
-  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK);
+  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
   struct nw_control_view view; size_t length; assert(!nw_control_decode(last_reply, reply_length, &view));
   const u8 *ies = nw_control_get(&view, NW_CONTROL_ATTR_IE, &length); assert(ies && length == 5 && ies[2] == 'a');
+  /* Oversized single IE is skipped and >256 BSS entries truncate cleanly without -ENOBUFS. */
+  struct cfg80211_internal_bss *extra = calloc(260, sizeof(*extra)); assert(extra);
+  struct cfg80211_bss_ies *huge_ies = calloc(1, sizeof(*huge_ies) + 7900); assert(huge_ies);
+  huge_ies->len = 7900;
+  for (unsigned i = 0; i < 260; i++) {
+    INIT_LIST_HEAD(&extra[i].list); list_add_tail(&extra[i].list, &rdev->bss_list);
+    memcpy(extra[i].pub.bssid, ap, ETH_ALEN);
+    extra[i].pub.bssid[4] = (u8)((i + 2) >> 8); extra[i].pub.bssid[5] = (u8)(i + 2);
+    extra[i].pub.channel = &channel; extra[i].pub.signal = -5000;
+    extra[i].pub.ies = (i == 0) ? huge_ies : bss[0].pub.ies;
+  }
+  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 0); assert(exchange() == NW_CONTROL_OK && bss_expirations == 2);
+  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 255); assert(exchange() == NW_CONTROL_OK);
+  begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 256); assert(exchange() == NW_CONTROL_NOT_FOUND);
+  for (unsigned i = 0; i < 260; i++) list_del(&extra[i].list);
+  free(huge_ies); free(extra);
   begin(NW_CONTROL_SCAN); u8 ssids[33] = {3,'a','b','c'}; nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, sizeof(ssids));
-  assert(exchange() == NW_CONTROL_OK); assert(rdev->scan_req);
+  assert(exchange() == NW_CONTROL_OK && scans_seen == 1 && last_scan_ssids == 1 && !last_scan_ssids_null); assert(rdev->scan_req);
   struct sk_buff *done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
   kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
+  /* Passive 0-SSID scan sets req.ssids = NULL (crediting UniXNU/Ath12kWifi#12). */
+  begin(NW_CONTROL_SCAN);
+  assert(exchange() == NW_CONTROL_OK && scans_seen == 2 && last_scan_ssids == 0 && last_scan_ssids_null); assert(rdev->scan_req);
+  done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
+  kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
+  /* Verify begin_attempt clears wedged TX subqueues and carrier across dev_close/dev_open. */
+  netif_stop_subqueue(dev, 0); netif_carrier_on(dev);
+  assert(__netif_subqueue_stopped(dev, 0) && netif_carrier_ok(dev));
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
+  assert(!__netif_subqueue_stopped(dev, 0) && !netif_carrier_ok(dev));
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));

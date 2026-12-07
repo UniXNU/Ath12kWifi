@@ -62,6 +62,7 @@ modes = (
     "wrong-sae",
     "wrong-sae-local",
     "scan",
+    "scan-abort-join",
 )
 output = ""
 for mode in modes:

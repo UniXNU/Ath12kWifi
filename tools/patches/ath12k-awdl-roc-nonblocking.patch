@@ -1,0 +1,60 @@
+--- a/mac.c
++++ b/mac.c
+@@ -5186,7 +5186,8 @@
+ 		goto out;
+ 	}
+ 
+-	ret = wait_for_completion_timeout(&ar->scan.completed, 3 * HZ);
++	ret = wait_for_completion_timeout(&ar->scan.completed,
++					  ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ);
+ 	if (ret == 0) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to receive scan abort comple: timed out\n");
+@@ -5335,7 +5336,8 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = wait_for_completion_timeout(&ar->scan.started, 1 * HZ);
++	ret = wait_for_completion_timeout(&ar->scan.started,
++					  ar->scan.is_roc ? msecs_to_jiffies(150) : 1 * HZ);
+ 	if (ret == 0) {
+ 		ret = ath12k_scan_stop(ar);
+ 		if (ret)
+@@ -13753,6 +13755,8 @@
+ 	arg->dwell_time_passive = scan_time_msec;
+ 	arg->max_scan_time = scan_time_msec;
+ 	arg->scan_f_passive = 1;
++	bool awdl_roc = false;
++	u32 fw_dwell = duration < 16 ? 16u : ((u32)duration > scan_time_msec ? scan_time_msec : (u32)duration);
+ 	if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
+ 		extern int nw_awdl_bridge_is_active(void);
+ 		if (nw_awdl_bridge_is_active()) {
+@@ -13767,6 +13771,11 @@
+ 			nw_awdl_mon_dbg(30, 0x10u | (u32)roc_cfg);
+ 			arg->scan_f_offchan_mgmt_tx = 1;
+ 			arg->scan_f_offchan_data_tx = 1;
++			arg->dwell_time_active = fw_dwell;
++			arg->dwell_time_active_2g = fw_dwell;
++			arg->dwell_time_passive = fw_dwell;
++			arg->max_scan_time = fw_dwell + 16u < scan_time_msec ? fw_dwell + 16u : scan_time_msec;
++			awdl_roc = true;
+ 		}
+ 	}
+ 	arg->burst_duration = duration;
+@@ -13781,6 +13790,16 @@
+ 		return ret;
+ 	}
+ 
++	if (awdl_roc) {
++		/* Deliver WMI_SCAN_EVENT_FOREIGN_CHAN asynchronously via
++		 * nw_awdl_scan_event_hook instead of blocking the single wireless
++		 * worker up to 3 s waiting for on_channel; arm timeout from request
++		 * time so slow switches never overrun the 64 TU AW slot. */
++		ieee80211_queue_delayed_work(hw, &ar->scan.timeout,
++					     msecs_to_jiffies(fw_dwell + 40u));
++		return 0;
++	}
++
+ 	ret = wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ);
+ 	if (ret == 0) {
+ 		ath12k_warn(ar->ab, "failed to switch to channel for roc scan\n");

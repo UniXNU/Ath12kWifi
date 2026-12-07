@@ -1,0 +1,242 @@
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -600,8 +600,11 @@
+ 
+ 	rcu_read_lock();
+ 	ret = ath12k_wifi7_dp_rx_process_msdu(dp_pdev, msdu, &list, &rx_info);
+-	if (!ret)
++	if (!ret) {
++		/* REO never saw this MSDU: let mac80211 run duplicate check on non-802.3 frames. */
++		rx_status.flag &= ~RX_FLAG_DUP_VALIDATED;
+ 		ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info);
++	}
+ 	rcu_read_unlock();
+ 	if (ret)
+ 		dev_kfree_skb_any(msdu);
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2473,6 +2473,46 @@
+ 	return tlv_status;
+ }
+ 
++#define ATH12K_AWDL_REINJECT_DEDUP_SLOTS 64
++#define ATH12K_AWDL_REINJECT_DEDUP_NS    250000000ULL
++
++struct ath12k_awdl_reinject_dedup_entry {
++	u64 ts_ns;
++	u16 peer_id;
++	u16 seq_ctrl;
++	u8 tid;
++	u8 valid;
++};
++
++static struct ath12k_awdl_reinject_dedup_entry
++	ath12k_awdl_reinject_dedup[ATH12K_AWDL_REINJECT_DEDUP_SLOTS];
++static u32 ath12k_awdl_reinject_dedup_idx;
++
++static bool ath12k_wifi7_awdl_reinject_is_dup(u16 peer_id, u8 tid, u16 seq_ctrl,
++					      u64 now_ns)
++{
++	u32 i;
++
++	for (i = 0; i < ATH12K_AWDL_REINJECT_DEDUP_SLOTS; i++) {
++		struct ath12k_awdl_reinject_dedup_entry *e =
++			&ath12k_awdl_reinject_dedup[i];
++
++		if (e->valid && e->peer_id == peer_id && e->tid == tid &&
++		    e->seq_ctrl == seq_ctrl && now_ns >= e->ts_ns &&
++		    (now_ns - e->ts_ns) < ATH12K_AWDL_REINJECT_DEDUP_NS)
++			return true;
++	}
++
++	i = ath12k_awdl_reinject_dedup_idx++ &
++	    (ATH12K_AWDL_REINJECT_DEDUP_SLOTS - 1);
++	ath12k_awdl_reinject_dedup[i].ts_ns = now_ns;
++	ath12k_awdl_reinject_dedup[i].peer_id = peer_id;
++	ath12k_awdl_reinject_dedup[i].seq_ctrl = seq_ctrl;
++	ath12k_awdl_reinject_dedup[i].tid = tid;
++	ath12k_awdl_reinject_dedup[i].valid = 1;
++	return false;
++}
++
+ static int
+ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 			       struct dp_mon_mpdu *mon_mpdu,
+@@ -2500,6 +2540,10 @@
+ 			bool not_awdl = false;
+ 			u8 decap_seen = DP_RX_DECAP_TYPE_RAW;
+ 			bool fcs_bad = false;
++			bool reinject_has_sn = false;
++			u16 reinject_peer_id = 0;
++			u16 reinject_seq_ctrl = 0;
++			u8 reinject_tid = 0;
+ 			struct sk_buff *cur, *next_skb, *last_skb = head;
+ 			u32 freq = 0;
+ 			s8 rssi = -55;
+@@ -2554,6 +2598,20 @@
+ 				  nw_awdl_mon_dbg(25, rx_info.decap_type); nw_awdl_mon_dbg(27, rx_info.err_bitmap); }
+ 				decap_seen = rx_info.decap_type;
+ 				fcs_bad = (rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS) != 0;
++				if (!fcs_bad && !rx_info.is_mcbc && rx_info.seq_ctl_valid) {
++					struct ieee80211_hdr dot11_hdr = {};
++					u16 sc;
++
++					ath12k_dp_rx_desc_get_dot11_hdr(dp_pdev->dp->hal,
++									first_desc, &dot11_hdr);
++					sc = le16_to_cpu(dot11_hdr.seq_ctrl);
++					if ((sc >> 4) != rx_info.seq_no)
++						sc = (u16)(rx_info.seq_no << 4);
++					reinject_has_sn = true;
++					reinject_peer_id = rx_info.peer_id;
++					reinject_tid = rx_info.tid;
++					reinject_seq_ctrl = sc;
++				}
+ 				if (!(rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
+ 				    (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW ||
+ 				     rx_info.decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI)) {
+@@ -2627,13 +2685,21 @@
+ 				if (decap_seen == DP_RX_DECAP_TYPE_RAW) {
+ 					nw_awdl_mon_dbg(34, 1);
+ 				} else if (nw_awdl_rxcfg_reinject()) {
+-					nw_awdl_mon_dbg(35, 1);
+-					for (cur = head; cur; cur = next_skb) {
+-						next_skb = cur->next;
+-						cur->next = NULL;
+-						nw_awdl_mon_dbg(ath12k_wifi7_dp_rx_awdl_reinject(dp_pdev, napi, cur) ? 33 : 32, 1);
++					if (reinject_has_sn &&
++					    ath12k_wifi7_awdl_reinject_is_dup(reinject_peer_id,
++									      reinject_tid,
++									      reinject_seq_ctrl,
++									      ktime_get_ns())) {
++						nw_awdl_mon_dbg(33, 1);
++					} else {
++						nw_awdl_mon_dbg(35, 1);
++						for (cur = head; cur; cur = next_skb) {
++							next_skb = cur->next;
++							cur->next = NULL;
++							nw_awdl_mon_dbg(ath12k_wifi7_dp_rx_awdl_reinject(dp_pdev, napi, cur) ? 33 : 32, 1);
++						}
++						head = NULL;
+ 					}
+-					head = NULL;
+ 				} else {
+ 					nw_awdl_mon_dbg(35, 1);
+ 				}
+@@ -2944,11 +3010,15 @@
+ 				{ extern void nw_awdl_mon_dbg(u32 idx, u32 val);
+ 				  nw_awdl_mon_dbg(20, msdu_ppdu_id); nw_awdl_mon_dbg(21, *ppdu_id); }
+ 
+-				if (ath12k_dp_mon_comp_ppduid(msdu_ppdu_id,
+-							      ppdu_id)) {
+-					{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(6, 1); }
+-					spin_unlock_bh(&pmon->mon_lock);
+-					return rx_bufs_used;
++				if (ar->monitor_started) {
++					if (ath12k_dp_mon_comp_ppduid(msdu_ppdu_id,
++								      ppdu_id)) {
++						{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(6, 1); }
++						spin_unlock_bh(&pmon->mon_lock);
++						return rx_bufs_used;
++					}
++				} else {
++					*ppdu_id = msdu_ppdu_id;
+ 				}
+ 				pmon->mon_last_linkdesc_paddr = paddr;
+ 				is_first_msdu = false;
+@@ -3010,14 +3080,14 @@
+  */
+ #define MON_DEST_RING_STUCK_MAX_CNT 16
+ 
+-static void
++static u32
+ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 				    u32 quota, struct napi_struct *napi)
+ {
+ 	struct ath12k_mon_data *pmon = (struct ath12k_mon_data *)&ar->dp.mon_data;
+ 	struct ath12k_pdev_mon_stats *rx_mon_stats;
+ 	u32 ppdu_id, rx_bufs_used = 0, ring_id;
+-	u32 mpdu_rx_bufs_used, npackets = 0;
++	u32 mpdu_rx_bufs_used, npackets = 0, mpdus_reaped = 0;
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	void *ring_entry, *mon_dst_srng;
+@@ -3028,7 +3098,7 @@
+ 	{
+ 		int dst_id = (mac_id < ab->hw_params->num_rxdma_dst_ring) ? mac_id : 0;
+ 		if (!dp->rxdma_err_dst_ring[dst_id].vaddr)
+-			return;
++			return 0;
+ 		ring_id = dp->rxdma_err_dst_ring[dst_id].ring_id;
+ 	}
+ 	srng = &ab->hal.srng_list[ring_id];
+@@ -3046,6 +3116,9 @@
+ 
+ 	while ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {
+ 		struct sk_buff *head_msdu, *tail_msdu;
++
++		if (!ar->monitor_started && quota && mpdus_reaped >= quota)
++			break;
+ 
+ 		{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(0, 1); }
+ 		head_msdu = NULL;
+@@ -3058,6 +3131,12 @@
+ 								    &rx_desc_used_list,
+ 								    &npackets,
+ 								    &ppdu_id);
++
++		if (!ar->monitor_started && mpdu_rx_bufs_used) {
++			spin_lock_bh(&pmon->mon_lock);
++			pmon->mon_ppdu_info.ppdu_id = ppdu_id;
++			spin_unlock_bh(&pmon->mon_lock);
++		}
+ 
+ 		rx_bufs_used += mpdu_rx_bufs_used;
+ 
+@@ -3115,6 +3194,7 @@
+ 
+ 		ring_entry = ath12k_hal_srng_dst_get_next_entry(ar->ab,
+ 								mon_dst_srng);
++		mpdus_reaped++;
+ 		if (!ar->monitor_started) {
+ 			spin_lock_bh(&pmon->mon_lock);
+ 			pmon->mon_last_linkdesc_paddr = 0;
+@@ -3132,6 +3212,7 @@
+ 					    &rx_desc_used_list,
+ 					    rx_bufs_used);
+ 	}
++	return mpdus_reaped;
+ }
+ 
+ static enum dp_mon_status_buf_state
+@@ -3413,14 +3494,15 @@
+ 	enum hal_rx_mon_status hal_status;
+ 	struct sk_buff_head skb_list;
+ 	int num_buffs_reaped;
++	int orig_budget = *budget;
+ 	struct sk_buff *skb;
+ 
+ 	__skb_queue_head_init(&skb_list);
+ 
+ 	num_buffs_reaped = ath12k_wifi7_dp_rx_reap_mon_status_ring(ar->ab, mac_id,
+ 								   budget, &skb_list);
+ 	if (!num_buffs_reaped)
+ 		goto exit;
+ 
+ 	while ((skb = __skb_dequeue(&skb_list))) {
+ 		{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(16, 1); }
+@@ -3441,12 +3523,14 @@
+ 				if (!ar->monitor_started)
+ 					nw_awdl_mon_stat_hook(1, 0);
+ 				pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
+-				ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);
++				ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id,
++								    (*budget > 0) ? *budget : orig_budget,
++								    napi);
+ 				pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
+ 			}
+ 		}
+ 
+ 		dev_kfree_skb_any(skb);
+ 	}
+ 
+ exit:

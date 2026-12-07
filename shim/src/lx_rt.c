@@ -399,7 +399,7 @@ int lx_pump(void) {
     /* NORESTART callbacks may have freed their timer. */
     if (restart == HRTIMER_RESTART && !due->armed) { due->armed = true; list_add_tail(&due->entry, &g_hrtimers); }
   }
-  const u64 work_started = lx_now_ms();
+  const u64 work_started = lx_now_ns();
   for (int budget = 64; budget > 0; budget--) {
     struct work_struct *w = 0; struct list_head *e;
     for (e = g_work.next; e != &g_work; e = e->next) {
@@ -416,7 +416,7 @@ int lx_pump(void) {
     where(3, (const void *)w->func);
     g_running_queue[g_nrunning] = w->queue; g_running_ticket[g_nrunning] = w->ticket;
     g_running[g_nrunning++] = w; if (w->func) w->func(w); g_nrunning--;
-    if (lx_now_ms() - work_started >= 2) break;
+    if (lx_now_ns() - work_started >= 4000000ULL) break;
   }
   g_depth--;
   rcu_drain();

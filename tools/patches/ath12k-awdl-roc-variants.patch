@@ -1,0 +1,19 @@
+--- a/mac.c
++++ b/mac.c
+@@ -13756,7 +13756,15 @@
+ 	if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
+ 		extern int nw_awdl_bridge_is_active(void);
+ 		if (nw_awdl_bridge_is_active()) {
+-			arg->scan_f_promisc_mode = 1;
++			extern int nw_awdl_rxcfg_roc_flags(void);
++			extern void nw_awdl_mon_dbg(u32 idx, u32 val);
++			int roc_cfg = nw_awdl_rxcfg_roc_flags();
++
++			/* diagnostic variants: bit 0 drops the promiscuous filter, bit 1 makes the ROC an active scan */
++			arg->scan_f_promisc_mode = !(roc_cfg & 1);
++			if (roc_cfg & 2)
++				arg->scan_f_passive = 0;
++			nw_awdl_mon_dbg(30, 0x10u | (u32)roc_cfg);
+ 			arg->scan_f_offchan_mgmt_tx = 1;
+ 			arg->scan_f_offchan_data_tx = 1;
+ 		}

@@ -25,11 +25,10 @@ if 'nw_mhi_pre_load' not in s:
     s=s.replace(mark,'\t{ extern void nw_mhi_pre_load(struct mhi_controller *); nw_mhi_pre_load(mhi_cntrl); }\n'+mark,1)
 open(p,'w').write(s)
 PY
-# The refill ring of the receive buffers is the largest user of the endpoint's DMA window; the copy of dp.h makes it 512 buffers instead of 4096.
-# The firmware spreads those buffers over one ring per radio MAC, and the ring of the MAC that receives nothing keeps what it gets: at 2048
-# entries it ends up holding all 512 and the other MAC stops receiving after some hundred frames. At 128 entries it can hold at most a quarter.
-rm -f $O/dp.h; sed -e 's/^#define DP_RXDMA_BUF_RING_SIZE\t\t4096/#define DP_RXDMA_BUF_RING_SIZE\t\t512/' -e 's/^#define DP_RX_MAC_BUF_RING_SIZE\t\t2048/#define DP_RX_MAC_BUF_RING_SIZE\t\t128/' $A/dp.h > $O/dp.h
-grep -q 'DP_RXDMA_BUF_RING_SIZE.*512' $O/dp.h && grep -q 'DP_RX_MAC_BUF_RING_SIZE.*128' $O/dp.h || { echo "dp.h patch missed" >&2; exit 1; }
+# With the 96 MiB SMMU DMA window and the 2560-byte RX pool class, keep upstream
+# WCN7850 RXDMA refill (4096 buffers = 10 MiB) and per-MAC (2048 entries) ring
+# sizes so high-throughput 80/160 MHz AMPDU bursts never starve RXDMA refill.
+grep -q 'DP_RXDMA_BUF_RING_SIZE.*4096' $O/dp.h && grep -q 'DP_RX_MAC_BUF_RING_SIZE.*2048' $O/dp.h || { echo "dp.h ring size check missed" >&2; exit 1; }
 # Sending a command is the condition of the wait in ath12k_wmi_cmd_send: that wait must evaluate it once per round and never after it has succeeded.
 rm -f $O/wmi.c; sed '/^int ath12k_wmi_cmd_send(/,/^}/ s/wait_event_timeout(/wait_event_timeout_once(/' $A/wmi.c > $O/wmi.c
 grep -q 'wait_event_timeout_once' $O/wmi.c || { echo "wmi.c patch missed" >&2; exit 1; }

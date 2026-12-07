@@ -1,0 +1,63 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -730,10 +730,25 @@
+ 	u32 buf_len, buf_len_aligned;
+ 	u32 vdev_id = arvif->vdev_id;
+ 	bool link_agnostic = false;
++	bool offchan_data = false;
+ 	struct sk_buff *skb;
+ 	int ret, len;
+ 	void *ptr;
+ 
++	/* AWDL unicast data on the P2P device: WMI_MGMT_TX_SEND never completes these (the firmware wants a peer
++	 * for unicast data on that path), so use the off-channel data command, which completes on
++	 * WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID. Same fixed parameters as the mgmt command. */
++	if (vif->type == NL80211_IFTYPE_P2P_DEVICE && ieee80211_is_data(hdr->frame_control) &&
++	    !is_multicast_ether_addr(hdr->addr1)) {
++		extern void nw_awdl_mon_dbg(u32 idx, u32 val);
++		u32 svc = (test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ab->wmi_ab.svc_map) ? 1u : 0u) |
++			  (test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ab->wmi_ab.svc_map) ? 2u : 0u);
++
++		nw_awdl_mon_dbg(31, 0x100u | svc);
++		offchan_data = svc != 0;
++		nw_awdl_mon_dbg(offchan_data ? 38 : 39, 1);
++	}
++
+ 	buf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);
+ 
+ 	buf_len_aligned = roundup(buf_len, sizeof(u32));
+@@ -758,7 +773,8 @@
+ 		return -ENOMEM;
+ 
+ 	cmd = (struct wmi_mgmt_send_cmd *)skb->data;
+-	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MGMT_TX_SEND_CMD,
++	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(offchan_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :
++						 WMI_TAG_MGMT_TX_SEND_CMD,
+ 						 sizeof(*cmd));
+ 	cmd->vdev_id = cpu_to_le32(vdev_id);
+ 	cmd->desc_id = cpu_to_le32(buf_id);
+@@ -796,10 +812,12 @@
+ 	ml_params->hw_link_id = cpu_to_le32(WMI_MGMT_LINK_AGNOSTIC_ID);
+ 
+ send:
+-	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);
++	ret = ath12k_wmi_cmd_send(wmi, skb, offchan_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :
++				  WMI_MGMT_TX_SEND_CMDID);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab,
+-			    "failed to submit WMI_MGMT_TX_SEND_CMDID cmd\n");
++			    "failed to submit %s cmd\n",
++			    offchan_data ? "WMI_OFFCHAN_DATA_TX_SEND_CMDID" : "WMI_MGMT_TX_SEND_CMDID");
+ 		dev_kfree_skb(skb);
+ 	}
+ 
+@@ -7856,6 +7874,9 @@
+ 	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
+ 				  ath12k_wmi_tlv_services_parser,
+ 				  NULL);
++	ath12k_info(ab, "awdl: wmi svc offchan_tx_wmi=%d offchan_data_tid=%d\n",
++		    test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ab->wmi_ab.svc_map) ? 1 : 0,
++		    test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ab->wmi_ab.svc_map) ? 1 : 0);
+ 	return ret;
+ }
+ 
