@@ -25,6 +25,17 @@ def resolve(name, source, check_only):
                         "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)
     revision = git(directory, "rev-parse", "HEAD")
     if revision != source["commit"]:
+        # The pinned commit may no longer be the branch tip (the upstream
+        # branch advanced). Fetch the exact locked commit by SHA — hosts such
+        # as GitHub allow fetching reachable commits — and detach onto it, so
+        # the checkout keeps the locked source identity.
+        try:
+            git(directory, "fetch", "--depth", "1", "origin", source["commit"])
+            git(directory, "checkout", "--detach", source["commit"])
+            revision = git(directory, "rev-parse", "HEAD")
+        except subprocess.CalledProcessError:
+            pass
+    if revision != source["commit"]:
         raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
     paths = [path.strip("/") for path in source["paths"]]
     # Some hosts have case-folding changes in unrelated kernel headers; only
