@@ -6,6 +6,9 @@ struct net_device;
 struct nw_cfg80211_observer {
   void (*ready)(struct net_device *dev);
   void (*event)(unsigned operation, int status, const struct nw_control_view *view);
+  void (*before_radio_stop)(void);
+  void (*before_begin_attempt)(void);
+  void (*before_sta_scan)(void);
 };
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *observer);
 struct net_device *nw_cfg80211_primary(void);

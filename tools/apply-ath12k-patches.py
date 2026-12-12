@@ -10,7 +10,18 @@ tree = root / "out/ath12k-src"
 subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
 records = []
 patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
-           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"])]
+           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
+           ("ath12k-awdl-mgmt-rx-hook.patch", ["wmi.c"]),
+           ("ath12k-awdl-live-bridge.patch", ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
+           ("ath12k-awdl-mon-diag.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
+           ("ath12k-awdl-monitor-vdev.patch", ["mac.c"]),
+           ("ath12k-awdl-offchan-data-compl.patch", ["wmi.c"]),
+           ("ath12k-awdl-offchan-data-tx.patch", ["wmi.c"]),
+           ("ath12k-awdl-roc-variants.patch", ["mac.c"]),
+           ("ath12k-awdl-roc-nonblocking.patch", ["mac.c"]),
+           ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"]),
+           ("ath12k-awdl-reinject-dedup-and-mon-drain.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
+           ("ath12k-he-rx-tx-mcs-clamp.patch", ["dp_rx.c", "dp_htt.c", "wifi7/dp_tx.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

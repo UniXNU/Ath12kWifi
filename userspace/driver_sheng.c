@@ -17,11 +17,30 @@ struct sheng_driver {
   uint64_t generation;
   unsigned references;
   unsigned join_frequency;
-  int closing, failed, drain_scheduled;
+  int closing, failed, drain_scheduled, scan_active, scan_aborting;
 };
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
+static void sheng_scan_timeout(void *eloop_ctx, void *timeout_ctx);
 void nw_sheng_wireless_event(void *context, const struct nw_control_view *view);
+static void sheng_abort_scan(struct sheng_driver *driver)
+{
+  if (!driver->scan_active) return;
+  driver->scan_active = 0;
+  eloop_cancel_timeout(sheng_scan_timeout, driver, NULL);
+  if (driver->closing || driver->failed) return;
+  union wpa_event_data event;
+  os_memset(&event, 0, sizeof(event));
+  event.scan_info.aborted = 1;
+  driver->scan_aborting = 1;
+  wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event);
+  driver->scan_aborting = 0;
+}
+static void sheng_scan_timeout(void *eloop_ctx, void *timeout_ctx)
+{
+  (void)timeout_ctx;
+  sheng_abort_scan(eloop_ctx);
+}
 static void sheng_release(struct sheng_driver *driver)
 {
   if (--driver->references) return;
@@ -137,13 +156,20 @@ static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
     return sheng_invalid(&b);
-  return sheng_rpc(driver, &b, &reply);
+  int result = sheng_rpc(driver, &b, &reply);
+  if (!result) {
+    driver->scan_active = 1;
+    eloop_cancel_timeout(sheng_scan_timeout, driver, NULL);
+    eloop_register_timeout(15, 0, sheng_scan_timeout, driver, NULL);
+  }
+  return result;
 }
 static struct wpa_scan_results *sheng_scan_results(void *priv)
 {
   struct sheng_driver *driver = priv;
   struct wpa_scan_results *results = os_zalloc(sizeof(*results));
   if (!results) return NULL;
+  if (driver->scan_aborting) return results;
   /* The kernel freezes a BSS snapshot until this indexed dump ends. */
   for (unsigned index = 0; index < 4096; index++) {
     u8 bytes[96]; struct nw_control_builder b; struct nw_control_view reply;
@@ -361,8 +387,13 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
                  operation == NW_CONTROL_POWER_REQUEST || operation == NW_CONTROL_SCAN_REQUEST;
   if (frontend) {
     if (view->header.generation < driver->generation) return;
+    int generation_advanced = view->header.generation > driver->generation;
     driver->generation = view->header.generation;
     nw_control_client_generation(driver->client, driver->generation);
+    /* A kernel generation advance tears down primary netdev and drops the
+     * previous scan's NW_CONTROL_SCAN_DONE. Clear scan_work synchronously
+     * before dispatching the new frontend command, matching driver_nl80211. */
+    if (generation_advanced) sheng_abort_scan(driver);
     if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
     if (operation == NW_CONTROL_JOIN_REQUEST) {
       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
@@ -383,6 +414,8 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
   case NW_CONTROL_SCAN_STARTED:
     wpa_supplicant_event(driver->context, EVENT_SCAN_STARTED, NULL); break;
   case NW_CONTROL_SCAN_DONE:
+    driver->scan_active = 0;
+    eloop_cancel_timeout(sheng_scan_timeout, driver, NULL);
     event.scan_info.aborted = view->header.status != NW_CONTROL_OK;
     wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
   case NW_CONTROL_AUTH_FRAME: {
@@ -482,8 +515,10 @@ static void sheng_deinit(void *priv)
 {
   struct sheng_driver *driver = priv;
   driver->closing = 1;
+  driver->scan_active = 0;
   eloop_unregister_read_sock(nw_control_client_fd(driver->client));
   eloop_cancel_timeout(sheng_drain, driver, NULL);
+  eloop_cancel_timeout(sheng_scan_timeout, driver, NULL);
   sheng_release(driver);
 }
 static void *sheng_init(void *context, const char *ifname)

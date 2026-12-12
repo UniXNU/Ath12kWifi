@@ -14,6 +14,7 @@
 #include "crypto/crypto.h"
 #include "drivers/driver.h"
 #include "wpa_supplicant_i.h"
+#include "../wpa_supplicant/config.h"
 #include "config_ssid.h"
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
@@ -77,12 +78,12 @@ static u8 anonce[32], gtk[32], group2[32], igtk[16], message3[512];
 static size_t message3_length;
 static struct wpa_supplicant *supplicant;
 static int passed;
-static int open_network, wrong_password, scan_mode;
+static int open_network, wrong_password, scan_mode, scan_abort_join_mode;
 static int mixed_mode, wpa1_mode, sae_mode, transition_mode, wrong_sae, wrong_sae_local;
 /* WPA2/WPA3 transition AP, station given the daemon's pre-derived PMK (IO80211 cipher 6): PSK, never SAE. */
 static int transition_pmk;
 static int marks_mode;
-static unsigned scan_frequencies_seen;
+static unsigned scan_frequencies_seen, scans_requested;
 #ifdef CONFIG_SAE
 static struct sae_data ap_sae;
 static struct sae_pt *ap_sae_pt;
@@ -604,6 +605,14 @@ static void *kernel(void *unused)
         assert(!nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, sizeof(frequencies)));
         send_packet(&b); break;
       }
+      if (scan_abort_join_mode) {
+        /* Start a 40-channel (>32, <=64) manual scan that will be interrupted by a generation-bumping JOIN_REQUEST. */
+        u8 frequencies[40 * 4];
+        for (unsigned i = 0; i < 40; i++) WPA_PUT_LE32(frequencies + i * 4, 5180 + i * 20);
+        event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_REQUEST);
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, sizeof(frequencies)));
+        send_packet(&b); break;
+      }
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_JOIN_REQUEST);
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
       if (!open_network) assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
@@ -625,10 +634,22 @@ static void *kernel(void *unused)
       send_packet(&b); break;
     case NW_CONTROL_SCAN:
       {
+        unsigned scan_seq = ++scans_requested;
         size_t bytes; const u8 *frequencies = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
         if (scan_mode) {
           assert(frequencies && bytes == 8 && WPA_GET_LE32(frequencies) == 2437 && WPA_GET_LE32(frequencies + 4) == 5180);
           __atomic_add_fetch(&scan_frequencies_seen, 1, __ATOMIC_RELEASE);
+        } else if (scan_abort_join_mode && scan_seq == 1) {
+          assert(frequencies && bytes == 40 * 4 && WPA_GET_LE32(frequencies) == 5180 && WPA_GET_LE32(frequencies + 39 * 4) == 5180 + 39 * 20);
+          /* Drop NW_CONTROL_SCAN_DONE across a generation bump, exactly as nw_cfg80211_begin_attempt does on real hardware. */
+          generation++;
+          event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_JOIN_REQUEST);
+          assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
+          assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+          assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
+          assert(!nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, password, strlen((const char *)password)));
+          send_packet(&b);
+          break;
         } else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
       }
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b); break;
@@ -673,7 +694,13 @@ static void power_waits_for_selection(void)
   assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_OPERSTATE, 1));
   assert(!nw_control_decode(bytes, builder.length, &view));
   assert(!nw_supplicant_request(supplicant, &view));
-  assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
+  assert(supplicant->disconnected && !supplicant->conf->ssid &&
+         (supplicant->wpa_state == WPA_INACTIVE || supplicant->wpa_state == WPA_DISCONNECTED));
+  event_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_DISCONNECT_REQUEST);
+  assert(!nw_control_decode(bytes, builder.length, &view));
+  assert(!nw_supplicant_request(supplicant, &view));
+  assert(supplicant->disconnected && !supplicant->conf->ssid &&
+         (supplicant->wpa_state == WPA_INACTIVE || supplicant->wpa_state == WPA_DISCONNECTED));
 }
 static void check(void *unused, void *unused2)
 {
@@ -734,6 +761,7 @@ int main(int argc, char **argv)
   open_network = !strcmp(mode, "open");
   wrong_password = !strcmp(mode, "wrong");
   scan_mode = !strcmp(mode, "scan");
+  scan_abort_join_mode = !strcmp(mode, "scan-abort-join");
   mixed_mode = !strcmp(mode, "wpa2-mixed-tkip");
   wpa1_mode = !strcmp(mode, "wpa1-tkip");
   sae_mode = !strcmp(mode, "wpa3-sae");

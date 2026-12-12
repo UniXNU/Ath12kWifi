@@ -33,6 +33,7 @@ struct nw_board {
   int (*msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);   /* where the endpoint writes to raise vector 0 */
   void *(*map_phys)(uint64_t pa, size_t n);
   unsigned diagnostics;                              /* nonzero: also ask the firmware for its receive statistics while frames arrive */
+  uint16_t pci_mrrs;                                 /* PCIe Max Read Request Size in bytes (0 = default 512; 128..4096) */
 };
 struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
 /* Cumulative buffer counters; snapshots do not reset live ownership counts. */
@@ -55,6 +56,13 @@ struct nw_bss_info {
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
 struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; };
+enum {
+  NW_CSUM_RX_VALID = 1u << 0,
+  NW_CSUM_TX_TCP4  = 1u << 1,
+  NW_CSUM_TX_UDP4  = 1u << 2,
+  NW_CSUM_TX_TCP6  = 1u << 3,
+  NW_CSUM_TX_UDP6  = 1u << 4,
+};
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
   void (*scan_done)(void);
@@ -64,23 +72,27 @@ struct nw_wifi_events {
   void (*rx_flush)(void);                          /* end of a bounded receive batch */
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
+  void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional: with HW RX checksum status */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
 /* As nw_wifi_scan, on the given channels (MHz) only; none (count 0) is every supported channel. -EINVAL above
  * NW_WIFI_SCAN_FREQUENCIES_MAX: the caller scans every channel instead. */
-#define NW_WIFI_SCAN_FREQUENCIES_MAX 32
+#define NW_WIFI_SCAN_FREQUENCIES_MAX 64
 int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the
                                                                           * network was last heard, sleep included; 0 for the joined one */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
+int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));
+int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, void (*release)(void *),
+                         uint32_t csum_flags, int *wake_needed);
 void nw_wifi_status_get(struct nw_wifi_status *st);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */
@@ -97,6 +109,67 @@ extern struct nw_wifi_stats nw_wifi_stats;
 /* What the dispatcher runs now: kind (1 interrupt handler, 2 timer, 3 work, 4 board poll, 0 nothing), the function as an offset from
  * lx_now_ms, the nesting depth and the millisecond it started. A board can show it when the module stops making progress. */
 extern volatile uint64_t nw_wifi_where[4];
+/* ---- Software AWDL (Apple Wireless Direct Link) interface ----
+ * Default-off; all protocol & ring state is dynamically allocated only when enabled.
+ * Calls may come from any board thread; events fire on the wireless worker. */
+#define NW_WIFI_AWDL_MAX_PEERS 16
+struct nw_wifi_awdl_peer_info {
+  uint8_t mac[6];
+  int8_t rssi_dbm;
+  uint8_t version;
+  uint8_t devclass;
+  uint8_t pad;
+  uint16_t aw_seq;
+  uint32_t last_freq_mhz;
+  uint32_t age_ms;
+  uint32_t metric;
+};
+struct nw_wifi_awdl_status {
+  uint8_t enabled;
+  uint8_t sync_enabled;
+  uint8_t is_master;
+  uint8_t ch6_active;
+  uint32_t oper_mode;
+  uint32_t current_freq_mhz;
+  uint8_t self_mac[6];
+  uint8_t master_mac[6];
+  uint8_t sync_mac[6];
+  uint8_t peer_count;
+  uint8_t escalated;
+  uint16_t dist_to_master;
+  uint32_t self_metric;
+  uint32_t master_metric;
+  uint32_t master_counter;
+  uint32_t tx_psf, tx_mif, rx_psf, rx_mif;
+  uint32_t tx_data, rx_data, rx_dropped;
+  uint8_t chanseq[16];
+  struct nw_wifi_awdl_peer_info peers[NW_WIFI_AWDL_MAX_PEERS];
+};
+struct nw_wifi_awdl_action_meta {
+  uint8_t src_mac[6];
+  uint8_t dst_mac[6];
+  uint8_t bssid[6];
+  int8_t rssi_dbm;
+  uint8_t subtype;
+  uint32_t freq_mhz;
+  uint64_t rx_ts_us;
+};
+struct nw_wifi_awdl_events {
+  void (*rx)(const uint8_t *eth, size_t len);
+  void (*state_changed)(const struct nw_wifi_awdl_status *status);
+  void (*bt_coex_changed)(int ch6_active);
+  void (*action_rx)(const struct nw_wifi_awdl_action_meta *meta,
+                    const uint8_t *action_body, size_t len);
+};
+void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev);
+int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_override);
+int nw_wifi_awdl_tx(const uint8_t *eth, size_t len);
+void nw_wifi_awdl_status_get(struct nw_wifi_awdl_status *out);
+int nw_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count);
+void nw_wifi_awdl_sleep_quiesce(void);
+int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
+                           const uint8_t *action_body, size_t len);
+int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 #ifdef __cplusplus
 }
 #endif

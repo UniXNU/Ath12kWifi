@@ -1,0 +1,23 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -7277,8 +7277,20 @@
+ 	ath12k_dbg(ab, ATH12K_DBG_MGMT,
+ 		   "event mgmt rx freq %d band %d snr %d, rate_idx %d\n",
+ 		   status->freq, status->band, status->signal,
+ 		   status->rate_idx);
+ 
++	{
++		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm,
++						u64 rx_ts_us);
++		if (nw_awdl_mgmt_rx_hook(skb->data, skb->len, status->freq,
++					 (s8)status->signal,
++					 ktime_get_ns() / 1000ULL)) {
++			dev_kfree_skb(skb);
++			goto exit;
++		}
++	}
++
+ 	ieee80211_rx_ni(ath12k_ar_to_hw(ar), skb);
+ 
+ exit:

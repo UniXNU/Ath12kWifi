@@ -1,0 +1,13 @@
+--- a/tx.c
++++ b/tx.c
+@@ -294,7 +294,9 @@
+ 		 */
+ 		return TX_DROP;
+ 
+-	if (tx->sdata->vif.type == NL80211_IFTYPE_OCB)
++	/* AWDL data from the P2P device has no association either. */
++	if (tx->sdata->vif.type == NL80211_IFTYPE_OCB ||
++	    tx->sdata->vif.type == NL80211_IFTYPE_P2P_DEVICE)
+ 		return TX_CONTINUE;
+ 
+ 	if (tx->flags & IEEE80211_TX_PS_BUFFERED)

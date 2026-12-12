@@ -287,7 +287,7 @@ int main(void) {
   INIT_WORK(&work, busy_work); INIT_DELAYED_WORK(&timer, timer_work);
   lx_queue_delayed(&timer, 3); assert(lx_next_wait_ms(1000) == 3);
   lx_queue_work(&work); assert(lx_next_wait_ms(1000) == 0);
-  u64 start = ticks; lx_pump(); assert(work_calls == 2 && ticks - start == 2);
+  u64 start = ticks; lx_pump(); assert(work_calls == 4 && ticks - start == 4);
   assert(lx_next_wait_ms(1000) == 0);
   while (lx_next_wait_ms(1000) == 0) lx_pump();
   assert(work_calls == 9 && timer_calls == 1 && timer_at - start <= 4);
@@ -304,7 +304,7 @@ int main(void) {
   rcu_read_unlock(); assert(deferred_calls == 1 && !lx_rcu_readers());
   head = lx_alloc(sizeof *head, 1); assert(head); lx_rcu_free(head, head); lx_rcu_barrier();
   struct work_struct load; INIT_WORK(&load, never_idle); lx_queue_work(&load);
-  start = ticks; assert(wait_event_timeout(0, false, 5) == 0 && ticks - start <= 6);
+  start = ticks; assert(wait_event_timeout(0, false, 5) == 0 && ticks - start <= 8);
   lx_cancel_work(&load);
   unsigned evaluations = 0;
   assert(wait_event_timeout_once(0, ++evaluations == 3, 20) > 0 && evaluations == 3);

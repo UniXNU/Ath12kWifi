@@ -61,7 +61,7 @@ static void tx_worker(struct work_struct *work) {
   struct net_device *dev = tx->dev;
   u64 started = lx_now_ns();
   if (!netif_running(dev)) { tx_purge(dev); dev_put(dev); return; }
-  for (unsigned budget = 0; dev->carrier && budget < 64; budget++) {
+  for (unsigned budget = 0; dev->carrier && budget < 256; budget++) {
     int queue = tx_next_queue(dev); if (queue < 0) break;
     struct sk_buff *packet = __skb_dequeue(&tx->queues[queue]);
     unsigned cost = packet->truesize;
@@ -76,7 +76,7 @@ static void tx_worker(struct work_struct *work) {
       BUG_ON(result != NETDEV_TX_OK); tx->stats.dispatched++;
       dev->tx_backlog--; tx->memory -= cost;
     }
-    if (lx_now_ns() - started >= 2000000ULL) break;
+    if (lx_now_ns() - started >= 4000000ULL) break;
   }
   if (dev->carrier && tx_next_queue(dev) >= 0) lx_netdev_tx_kick(dev);
   dev_put(dev);
@@ -111,6 +111,9 @@ int dev_queue_xmit(struct sk_buff *packet) {
   }
   if (dev->tx_backlog >= dev->tx_queue_len || packet->truesize > dev->tx_memory_limit ||
       tx->memory > dev->tx_memory_limit - packet->truesize) {
+    static unsigned drop_logged;
+    if (drop_logged++ < 8)
+      lx_log(4, "wifi: netdev tx drop (backlog %u carrier %d stopped %lx)", dev->tx_backlog, dev->carrier, dev->stopped_queues);
     tx->stats.queue_full++; dev->stats.tx_dropped++; kfree_skb(packet); return 1; /* NET_XMIT_DROP */
   }
   __skb_queue_tail(&tx->queues[queue], packet); dev->tx_backlog++; tx->memory += packet->truesize; tx->stats.accepted++;
@@ -252,6 +255,7 @@ int dev_open(struct net_device *dev, struct netlink_ext_ack *extack) {
   if (netif_running(dev)) return 0;
   int result = notifier_to_errno(notify_device(dev, NETDEV_PRE_UP));
   if (result) return result;
+  dev->stopped_queues = 0;
   dev->running = true;
   result = dev->netdev_ops && dev->netdev_ops->ndo_open ? dev->netdev_ops->ndo_open(dev) : 0;
   if (!result) { dev->flags |= IFF_UP; notify_device(dev, NETDEV_UP); lx_netdev_tx_kick(dev); }
@@ -383,6 +387,7 @@ int dev_close(struct net_device *dev) {
     tx_purge(dev);
   }
   if (dev->netdev_ops && dev->netdev_ops->ndo_stop) dev->netdev_ops->ndo_stop(dev);
+  dev->stopped_queues = 0;
   dev->flags &= ~IFF_UP; notify_device(dev, NETDEV_DOWN); return 0;
 }
 

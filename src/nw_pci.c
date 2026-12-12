@@ -57,8 +57,26 @@ int pci_register_driver(struct pci_driver *drv) {
   device_initialize(&g_dev.dev);
   g_dev.msi_cap = nw_board->msi_cap; g_dev.bus = &g_bus;
   { u32 sub = 0; if (!nw_board->cfg_read(0x2c, 4, &sub)) { g_dev.subsystem_vendor = sub & 0xffff; g_dev.subsystem_device = sub >> 16; } }   /* the board file is picked by these */
-  /* The endpoint reads host memory in the largest pieces its device control register allows: ask for the smallest (128 bytes). */
-  { u32 ctl = 0; if (!nw_board->cfg_read(0x80000008, 2, &ctl)) { nw_board->cfg_write(0x80000008, 2, ctl & ~0x7000u); nw_board->cfg_read(0x80000008, 2, &sub_ctl_after); lx_log(6, "pci: device control %04x -> %04x", ctl, sub_ctl_after); } }
+  /* Program PCIe Device Control Max Read Request Size (bits 14:12): default 512 B (code 2)
+   * matching Linux PCIe bringup on SM8550 + WCN7850; board may override (e.g. wifi-mrrs=128). */
+  {
+    u32 mrrs_code = 2u; /* 512 bytes */
+    switch (nw_board->pci_mrrs) {
+    case 128:  mrrs_code = 0u; break;
+    case 256:  mrrs_code = 1u; break;
+    case 512:  mrrs_code = 2u; break;
+    case 1024: mrrs_code = 3u; break;
+    case 2048: mrrs_code = 4u; break;
+    case 4096: mrrs_code = 5u; break;
+    default:   mrrs_code = 2u; break;
+    }
+    u32 ctl = 0;
+    if (!nw_board->cfg_read(0x80000008, 2, &ctl)) {
+      nw_board->cfg_write(0x80000008, 2, (ctl & ~0x7000u) | (mrrs_code << 12));
+      nw_board->cfg_read(0x80000008, 2, &sub_ctl_after);
+      lx_log(6, "pci: device control %04x -> %04x", ctl, sub_ctl_after);
+    }
+  }
   for (const struct pci_device_id *id = drv->id_table; id && id->vendor; id++)
     if (id->device == g_dev.device) return drv->probe(&g_dev, id);
   return -ENODEV; }
