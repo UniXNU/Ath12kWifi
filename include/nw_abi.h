@@ -87,6 +87,15 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
 void nw_wifi_disconnect(void);
 int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
+/* MHI M3 across a platform sleep, with the radio already off: enter tells the firmware the host suspends (WMI WoW enable until HTC
+ * suspend completes) and moves MHI to M3; leave moves it back to M0 and sends the WoW wakeup indication. Queued, run by the wireless
+ * worker at its next step (the waits pump its work). nw_wifi_m3_state: NW_M3_AWAKE, NW_M3_SUSPENDED, NW_M3_BUSY while a request waits
+ * or runs, or a negative errno from the last attempt (the link is then awake). */
+#define NW_M3_AWAKE 0
+#define NW_M3_SUSPENDED 1
+#define NW_M3_BUSY 2
+int nw_wifi_m3_request(int enter);
+int nw_wifi_m3_state(void);
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */
