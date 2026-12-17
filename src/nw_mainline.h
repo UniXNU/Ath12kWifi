@@ -11,6 +11,8 @@ void nw_mainline_run(void);
 void nw_mainline_poll(void);
 unsigned nw_mainline_next_wait_ms(unsigned maximum);
 void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);
+void nw_mainline_link_info_update(const unsigned char *bssid, unsigned rate, unsigned char phy_mode,
+                                  unsigned char mcs, unsigned char nss, unsigned char bw_code);
 void nw_mainline_signal_update(const unsigned char *bssid, int signal);
 void nw_mainline_shutdown(void);
 int nw_mainline_pending(void);

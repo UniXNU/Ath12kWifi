@@ -10,7 +10,7 @@
 #include "nw_sta.h"
 #include "nw_events.h"
 
-#define MAX_BSS 48
+#define MAX_BSS 96
 #define IE_MAX 384
 #define EAPOL_RETRY_MS 1500
 #define STEP_TIMEOUT_MS 300
@@ -46,6 +46,35 @@ static struct {
 } C;
 static struct delayed_work g_timer; static struct delayed_work g_scan_timer;
 static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;
+static u8 g_reg_cc[2];
+
+__attribute__((weak)) void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2]) {
+  (void)hw; (void)alpha2;
+}
+
+static void apply_country_from_scan(void) {
+  if (!g_hw || g_reg_cc[0]) return;
+  u8 cc[2] = { 0, 0 };
+  int best = -200;
+  lock();
+  for (int i = 0; i < g_nbss; i++) {
+    const struct bss *b = &g_bss[i];
+    if (b->signal <= best) continue;
+    for (unsigned o = 0; o + 2 <= b->ie_len && o + 2 + b->ie[o + 1] <= b->ie_len; o += 2 + b->ie[o + 1]) {
+      if (b->ie[o] == 7 && b->ie[o + 1] >= 2 &&
+          b->ie[o + 2] >= 'A' && b->ie[o + 2] <= 'Z' &&
+          b->ie[o + 3] >= 'A' && b->ie[o + 3] <= 'Z' &&
+          !(b->ie[o + 2] == 'X' && b->ie[o + 3] == 'X')) {
+        cc[0] = b->ie[o + 2]; cc[1] = b->ie[o + 3]; best = b->signal; break;
+      }
+    }
+  }
+  unlock();
+  if (cc[0] && cc[1]) {
+    g_reg_cc[0] = cc[0]; g_reg_cc[1] = cc[1];
+    ath12k_nw_apply_country(g_hw, cc);
+  }
+}
 
 static void tx_frame(struct sk_buff *skb);
 static void connect_done(int res);
@@ -66,7 +95,17 @@ static void note_bss(struct sk_buff *skb) {
   b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);
   lock();
   int at = -1; for (int i = 0; i < g_nbss; i++) if (!memcmp(g_bss[i].bssid, b.bssid, 6) && g_bss[i].freq == b.freq) { at = i; break; }
-  if (at < 0) { if (g_nbss < MAX_BSS) at = g_nbss++; else { u64 old = ~0ull; for (int i = 0; i < MAX_BSS; i++) if (g_bss[i].seen < old) { old = g_bss[i].seen; at = i; } } }
+  if (at < 0) {
+    if (g_nbss < MAX_BSS) at = g_nbss++;
+    else {
+      u64 old = ~0ull;
+      for (int i = 0; i < MAX_BSS; i++) {
+        if (C.state >= NW_STA_AUTH && !memcmp(g_bss[i].bssid, C.ap.bssid, 6)) continue;
+        if (g_bss[i].seen < old) { old = g_bss[i].seen; at = i; }
+      }
+      if (at < 0) { unlock(); return; }
+    }
+  }
   /* a probe response carries the name even when the beacon hides it: keep a name once known */
   if (!b.ssid_len && at < g_nbss && !memcmp(g_bss[at].bssid, b.bssid, 6) && g_bss[at].ssid_len) { b.ssid_len = g_bss[at].ssid_len; memcpy(b.ssid, g_bss[at].ssid, 32); }
   g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;
@@ -101,6 +140,7 @@ static void do_scan(const u8 *ssid, u8 len) {
 void nw_sta_scan_done(bool aborted) {
   g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;
   lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);
+  apply_country_from_scan();
   if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;
   if (nw_events.scan_done) nw_events.scan_done(); }
 

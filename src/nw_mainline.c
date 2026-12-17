@@ -79,6 +79,35 @@ static u64 sta_interactive_until_ms;
 static u64 sta_high_throughput_until_ms;
 static u64 sta_bulk_throughput_until_ms;
 static struct work_struct transmit_work;
+static u8 g_passive_11d_cc[2];
+__attribute__((weak)) void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2]) {
+  (void)hw; (void)alpha2;
+}
+static void apply_country_from_scan(struct net_device *dev) {
+  if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy || g_passive_11d_cc[0]) return;
+  struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy);
+  if (!hw) return;
+  u8 cc[2] = {0, 0};
+  int best = -200;
+  lx_shared_spin_lock(&boundary_lock);
+  for (unsigned i = 0; i < bss_count; i++) {
+    const struct nw_bss_info *b = &bsses[i];
+    if (b->signal_dbm <= best) continue;
+    for (unsigned o = 0; o + 2 <= b->ie_len && o + 2 + b->ie[o + 1] <= b->ie_len; o += 2 + b->ie[o + 1]) {
+      if (b->ie[o] == WLAN_EID_COUNTRY && b->ie[o + 1] >= 2 &&
+          b->ie[o + 2] >= 'A' && b->ie[o + 2] <= 'Z' &&
+          b->ie[o + 3] >= 'A' && b->ie[o + 3] <= 'Z' &&
+          !(b->ie[o + 2] == 'X' && b->ie[o + 3] == 'X')) {
+        cc[0] = b->ie[o + 2]; cc[1] = b->ie[o + 3]; best = b->signal_dbm; break;
+      }
+    }
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  if (cc[0] && cc[1]) {
+    g_passive_11d_cc[0] = cc[0]; g_passive_11d_cc[1] = cc[1];
+    ath12k_nw_apply_country(hw, cc);
+  }
+}
 static void transmit(void);
 static void transmit_run(struct work_struct *work) {
   (void)work; transmit(); nw_mainline_poll();
@@ -221,6 +250,7 @@ static void ready(struct net_device *dev) {
 }
 static void clear_connection(unsigned state) {
   status.tx_rate_100kbps = 0;
+  status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
   sta_interactive_until_ms = 0;
@@ -231,14 +261,17 @@ static void promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
       !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
   ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
-  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
+  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 20000;
 }
 static void event(unsigned operation, int result, const struct nw_control_view *view) {
   if (stopping) return;
   struct net_device *dev = nw_cfg80211_primary();
   uint32_t value; size_t length;
   if (operation == NW_CONTROL_SCAN_DONE) {
-    if (dev) scan_snapshot(dev);
+    if (dev) {
+      scan_snapshot(dev);
+      apply_country_from_scan(dev);
+    }
     lx_shared_spin_lock(&boundary_lock);
     scan_waiting = false; active_scan_unscoped = false;
     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
@@ -385,7 +418,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
       if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
         ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
         ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
-        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 12000;
+        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 20000;
       } else if (active_scan_unscoped) {
         memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
         queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
@@ -399,7 +432,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
     ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
     memzero_explicit(&queued_scan, sizeof(queued_scan));
-    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 12000;
+    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 20000;
     sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SCAN);
   } else scan_ack_pending = true;
   lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -473,6 +506,14 @@ void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&bound
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
   lx_shared_spin_lock(&boundary_lock);
   if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;
+  lx_shared_spin_unlock(&boundary_lock);
+}
+void nw_mainline_link_info_update(const u8 *bssid, unsigned rate, u8 phy_mode, u8 mcs, u8 nss, u8 bw_code) {
+  lx_shared_spin_lock(&boundary_lock);
+  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {
+    status.tx_rate_100kbps = rate;
+    status.phy_mode = phy_mode; status.mcs = mcs; status.nss = nss; status.bw_code = bw_code;
+  }
   lx_shared_spin_unlock(&boundary_lock);
 }
 void nw_mainline_signal_update(const u8 *bssid, int signal) {

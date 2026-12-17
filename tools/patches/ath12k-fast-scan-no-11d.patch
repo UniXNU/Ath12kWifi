@@ -1,0 +1,101 @@
+From: UniXNU Contributors
+Subject: [PATCH] wifi: ath12k: disable per-scan 11d stall, tune scan dwell, and add passive country apply helper
+
+--- a/mac.c
++++ b/mac.c
+@@ -5336,8 +5336,8 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = wait_for_completion_timeout(&ar->scan.started,
+-					  ar->scan.is_roc ? msecs_to_jiffies(150) : 1 * HZ);
++	ret = wait_for_completion_timeout(&ar->scan.started,
++					  ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ);
+ 	if (ret == 0) {
+ 		ret = ath12k_scan_stop(ar);
+ 		if (ret)
+@@ -5914,7 +5914,7 @@
+ 		kfree(arg);
+ 	}
+ 
+-	if (ar->state_11d == ATH12K_11D_PREPARING &&
++	if (0 && !ret && ar->state_11d == ATH12K_11D_PREPARING &&
+ 	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+ 	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)
+ 		ath12k_mac_11d_scan_start(ar, arvif->vdev_id);
+@@ -10317,6 +10317,9 @@
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
++	/* Disabled: world regdb is preloaded and per-scan 11D offload
++	 * added a 4.88 s all-band stall to every scan. */
++	goto fin;
+ 	if (ar->regdom_set_by_user)
+ 		goto fin;
+ 
+@@ -10615,7 +10618,7 @@
+ 			goto err_peer_del;
+ 		}
+ 
+-		if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
++		if (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
+ 		    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+ 		    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
+ 			reinit_completion(&ar->completed_11d_scan);
+--- a/wmi.c
++++ b/wmi.c
+@@ -2461,13 +2461,14 @@
+ 	/* setup commonly used values */
+ 	arg->scan_req_id = 1;
+ 	arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+-	arg->dwell_time_active = 50;
++	arg->dwell_time_active = 30;
+ 	arg->dwell_time_active_2g = 0;
+-	arg->dwell_time_passive = 150;
++	arg->dwell_time_passive = 105;
+ 	arg->dwell_time_active_6g = 70;
+ 	arg->dwell_time_passive_6g = 70;
+-	arg->min_rest_time = 50;
+-	arg->max_rest_time = 500;
++	arg->min_rest_time = 25;
++	arg->max_rest_time = 100;
++	arg->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;
+ 	arg->repeat_probe_time = 0;
+ 	arg->probe_spacing_time = 0;
+ 	arg->idle_time = 0;
+--- a/core.c
++++ b/core.c
+@@ -1549,9 +1549,33 @@
+ 			ath12k_warn(ar->ab,
+ 				    "pdev id %d failed set current country code: %d\n",
+ 				    i, ret);
++		else
++			lx_log(6, "wifi: firmware regulatory country applied -> %c%c", arg.alpha2[0], arg.alpha2[1]);
+ 	}
+ }
+ 
++void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2])
++{
++	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
++	struct ath12k *ar = ah ? ath12k_ah_to_ar(ah, 0) : NULL;
++	struct ath12k_base *ab;
++
++	if (!ar || !ar->ab)
++		return;
++	ab = ar->ab;
++	spin_lock_bh(&ab->base_lock);
++	if (ab->new_alpha2[0] == alpha2[0] && ab->new_alpha2[1] == alpha2[1]) {
++		spin_unlock_bh(&ab->base_lock);
++		return;
++	}
++	ab->new_alpha2[0] = alpha2[0];
++	ab->new_alpha2[1] = alpha2[1];
++	spin_unlock_bh(&ab->base_lock);
++	ah->regd_updated = false;
++	lx_log(6, "wifi: regulatory country learned from beacon 11d IE -> %c%c", alpha2[0], alpha2[1]);
++	queue_work(ab->workqueue, &ab->update_11d_work);
++}
++
+ static void ath12k_core_post_reconfigure_recovery(struct ath12k_base *ab)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;

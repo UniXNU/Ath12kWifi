@@ -128,6 +128,11 @@ On sheng with 24A446, device checks cover Wi-Fi toggling, SSID scanning,
 WPA2 association, DHCP, traffic and join-result delivery. Current device
 checks pending: cancellation/timeout completion, runtime signal display,
 Data firmware startup, throughput, jitter and heat.
+
+## Regulatory, fast scan, and BDF integration
+
+The regulatory patch keeps per-radio frequency ranges (`ath12k-reg-ranges-per-radio.patch`), and `ath12k-dp-bank-profile-null.patch` guards bank profile teardown. `ath12k-fast-scan-no-11d.patch` disables the per-scan 4.88 s `WMI_11D_SCAN_START_CMDID` stall, tunes conservative scan dwell times (30 ms active, 105 ms passive), and exposes `ath12k_nw_apply_country()` so passive 802.11d IE 7 country codes learned from beacons apply via `update_11d_work`. Unscoped scans skip 6 GHz with a 20 s scan deadline. BDF downloads report their result and attempt `board.bin` after ELF BDF rejection (`ath12k-bdf-fallback.patch`). Country and bounded Wi-Fi diagnostics (`nw_wifi_diag_summary`, `nw_wifi_country_get`) and PHY/MCS/NSS/BW link info are exported for board consumers. Run `python3 tools/test-reg-range.py` and the existing control/runtime checks. Firmware selection belongs to the board repository.
+
 ## Multi-VDEV P2P / AWDL foundation
 
 `include/nw_p2p_awdl.h` and `src/nw_p2p_awdl.c` provide clean-room WCN7850 multi-VDEV lifecycle helpers (up to 4 VDEVs matching `config->num_vdevs = 4`, with distinct locally-administered MAC derivation and STA-coex gating), an off-channel Remain-On-Channel (ROC) state machine for AWDL social/data channels (6 / 44 / 149) with STA scan/roam/sleep preemption, and an Apple AWDL Vendor-Specific Action frame (`0x7F`, OUI `00:17:F2`, type `0x08`) TX builder and RX classifier/ring hook (`tools/patches/ath12k-awdl-mgmt-rx-hook.patch`). The RX hook and ROC engine are idle/disabled by default so single-STA `en0` behavior is unchanged. Run `python3 tools/test-p2p-awdl.py` and `python3 tools/test-mainline-runtime.py`.
