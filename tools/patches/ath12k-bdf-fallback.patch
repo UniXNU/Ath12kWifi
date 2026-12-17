@@ -1,0 +1,31 @@
+From: Sheng UniXNU Contributors
+Subject: [PATCH] wifi: ath12k: log QMI BDF download outcome and fall back to default board.bin on QMI rejection
+
+--- a/qmi.c
++++ b/qmi.c
+@@ -3136,8 +3136,23 @@
+ 	fw_size = min_t(u32, ab->hw_params->fw.board_size, bd.len);
+ 
+ 	ret = ath12k_qmi_load_file_target_mem(ab, bd.data, fw_size, type);
+-	if (ret < 0)
+-		ath12k_warn(ab, "qmi failed to load bdf file\n");
++	if (ret < 0) {
++		ath12k_warn(ab, "qmi failed to load bdf file (type=%d len=%u ret=%d)\n",
++			    type, fw_size, ret);
++		if (type == ATH12K_QMI_BDF_TYPE_ELF) {
++			ath12k_core_free_bdf(ab, &bd);
++			memset(&bd, 0, sizeof(bd));
++			if (!ath12k_core_fetch_board_data_api_1(ab, &bd, ATH12K_DEFAULT_BOARD_FILE)) {
++				fw_size = min_t(u32, ab->hw_params->fw.board_size, bd.len);
++				ret = ath12k_qmi_load_file_target_mem(ab, bd.data, fw_size, type);
++				ath12k_warn(ab, "qmi fallback board.bin load: len=%u ret=%d\n",
++					    fw_size, ret);
++			}
++		}
++	} else if (type == ATH12K_QMI_BDF_TYPE_ELF) {
++		ath12k_info(ab, "qmi bdf loaded: board_id=0x%x len=%u\n",
++			    ab->qmi.target.board_id, fw_size);
++	}
+ 
+ out:
+ 	ath12k_core_free_bdf(ab, &bd);

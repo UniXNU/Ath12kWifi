@@ -1,0 +1,39 @@
+--- a/dp.c
++++ b/dp.c
+@@ -346,6 +346,10 @@
+ 	bank_config = ath12k_dp_arch_tx_get_vdev_bank_config(dp, arvif);
+ 
+ 	spin_lock_bh(&dp->tx_bank_lock);
++	if (!dp->bank_profiles) {
++		spin_unlock_bh(&dp->tx_bank_lock);
++		return DP_INVALID_BANK_ID;
++	}
+ 	/* TODO: implement using idr kernel framework*/
+ 	for (i = 0; i < dp->num_bank_profiles; i++) {
+ 		if (dp->bank_profiles[i].is_configured &&
+@@ -388,14 +392,24 @@
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
+ {
++	if (!dp)
++		return;
++
+ 	spin_lock_bh(&dp->tx_bank_lock);
+-	dp->bank_profiles[bank_id].num_users--;
++	if (dp->bank_profiles && bank_id < dp->num_bank_profiles &&
++	    dp->bank_profiles[bank_id].num_users)
++		dp->bank_profiles[bank_id].num_users--;
+ 	spin_unlock_bh(&dp->tx_bank_lock);
+ }
+ 
+ static void ath12k_dp_deinit_bank_profiles(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 
++	if (!dp->bank_profiles)
++		return;
++	spin_lock_bh(&dp->tx_bank_lock);
+ 	kfree(dp->bank_profiles);
+ 	dp->bank_profiles = NULL;
++	dp->num_bank_profiles = 0;
++	spin_unlock_bh(&dp->tx_bank_lock);
+ }

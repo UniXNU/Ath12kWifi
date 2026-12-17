@@ -11,6 +11,9 @@ subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], che
 records = []
 patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
+           ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
+           ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"]),
+           ("ath12k-bdf-fallback.patch", ["qmi.c"]),
            ("ath12k-awdl-mgmt-rx-hook.patch", ["wmi.c"]),
            ("ath12k-awdl-live-bridge.patch", ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
            ("ath12k-awdl-mon-diag.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
@@ -21,7 +24,8 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-awdl-roc-nonblocking.patch", ["mac.c"]),
            ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"]),
            ("ath12k-awdl-reinject-dedup-and-mon-drain.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
-           ("ath12k-he-rx-tx-mcs-clamp.patch", ["dp_rx.c", "dp_htt.c", "wifi7/dp_tx.c"])]
+           ("ath12k-he-rx-tx-mcs-clamp.patch", ["dp_rx.c", "dp_htt.c", "wifi7/dp_tx.c"]),
+           ("ath12k-fast-scan-no-11d.patch", ["mac.c", "wmi.c", "core.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}
