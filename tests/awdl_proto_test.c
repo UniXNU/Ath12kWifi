@@ -1637,6 +1637,298 @@ static void test_cd88at_chanseq_update_and_sync_outlier(void) {
   CHECK(nw_awdl_proto_slot_remaining_ms(&rx_esc, s_start + 65535ULL) == 0u);
 }
 
+static void test_native_wifi_full_mtu_fcs_and_htc(void) {
+  const uint8_t self_mac[6] = {0x22, 0xe9, 0xd5, 0x00, 0x05, 0x66};
+  const uint8_t peer_mac[6] = {0x02, 0x25, 0x36, 0x58, 0x57, 0xf7};
+
+  /* Case 1: NATIVE_WIFI 满 1500 B MTU IPv6 报文末尾带 4 B 硬件 FCS (共 1544 B)，
+   * 必须依据 ip6_plen 精确裁去 4 B FCS 后输出 1514 B 以太网帧。 */
+  uint8_t eth_in[NW_AWDL_MAX_ETH_FRAME];
+  memset(eth_in, 0, sizeof(eth_in));
+  memcpy(eth_in + 0, self_mac, 6u);
+  memcpy(eth_in + 6, peer_mac, 6u);
+  eth_in[12] = 0x86u;
+  eth_in[13] = 0xddu;
+  eth_in[14] = 0x60u;
+  uint16_t ip6_plen = NW_AWDL_MAX_MTU - 40u; /* 1460 */
+  eth_in[18] = (uint8_t)(ip6_plen >> 8);
+  eth_in[19] = (uint8_t)(ip6_plen & 0xffu);
+  eth_in[20] = 6u; /* TCP */
+  for (size_t i = 54u; i < sizeof(eth_in); i++) eth_in[i] = (uint8_t)(i ^ 0x5au);
+
+  struct nw_awdl_proto peer;
+  CHECK(nw_awdl_proto_init(&peer, peer_mac, 100u) == 0);
+  uint8_t dot11_with_fcs[NW_AWDL_MAX_DOT11_DATA_FRAME + 4u];
+  size_t dlen = 0;
+  CHECK(nw_awdl_data_encap(&peer, eth_in, sizeof(eth_in), dot11_with_fcs, sizeof(dot11_with_fcs) - 4u, &dlen) == 0);
+  dot11_with_fcs[dlen + 0u] = 0xdeu;
+  dot11_with_fcs[dlen + 1u] = 0xadu;
+  dot11_with_fcs[dlen + 2u] = 0xbeu;
+  dot11_with_fcs[dlen + 3u] = 0xefu;
+
+  uint8_t eth_out[NW_AWDL_MAX_ETH_FRAME];
+  size_t elen = 0;
+  CHECK(nw_awdl_data_decap(dot11_with_fcs, dlen + 4u, eth_out, sizeof(eth_out), &elen) == 0);
+  CHECK(elen == sizeof(eth_in));
+  CHECK(memcmp(eth_out, eth_in, sizeof(eth_in)) == 0);
+
+  /* Case 2: RAW QoS + HTC (fc=0x8088, +6 B 头拓展) 携带满 MTU IPv6。 */
+  uint8_t htc_frame[24u + 2u + 4u + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + NW_AWDL_MAX_MTU];
+  memcpy(htc_frame, dot11_with_fcs, 24u);
+  htc_frame[0] = (uint8_t)((NW_IEEE80211_FC_DATA | NW_IEEE80211_STYPE_QOS_DATA) & 0xffu);
+  htc_frame[1] = (uint8_t)((NW_IEEE80211_FCTL_ORDER >> 8) & 0xffu);
+  memset(htc_frame + 24u, 0, 6u); /* QoS (2) + HTC (4) */
+  memcpy(htc_frame + 30u, dot11_with_fcs + 24u, dlen - 24u);
+  elen = 0;
+  CHECK(nw_awdl_data_decap(htc_frame, 30u + (dlen - 24u), eth_out, sizeof(eth_out), &elen) == 0);
+  CHECK(elen == sizeof(eth_in));
+  CHECK(memcmp(eth_out, eth_in, sizeof(eth_in)) == 0);
+
+  /* Case 3: WCN7850 monitor buffer 带 4 B FCS + 5 B ATH12K_MON_RX_DOT11_OFFSET (= 9 B) 及 16 B 对齐填充，
+   * 覆盖 1496 B / 1497 B / 1500 B IPv6（即实测 len=1547/1548 fc=0088/0888）均必须精确裁尾且不丢包。 */
+  static const uint16_t ip6_sizes[3] = {1496u, 1497u, 1500u};
+  static const size_t trail_sizes[2] = {9u, 16u};
+  for (size_t si = 0; si < 3u; si++) {
+    size_t ip_len = ip6_sizes[si];
+    size_t eth_sz = 14u + ip_len;
+    eth_in[18] = (uint8_t)((ip_len - 40u) >> 8);
+    eth_in[19] = (uint8_t)((ip_len - 40u) & 0xffu);
+    CHECK(nw_awdl_proto_init(&peer, peer_mac, 100u) == 0);
+    for (size_t ti = 0; ti < 2u; ti++) {
+      size_t trail = trail_sizes[ti];
+      uint8_t buf[24u + 2u + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + NW_AWDL_MAX_MTU + 32u];
+      size_t qlen = 0;
+      CHECK(nw_awdl_data_encap(&peer, eth_in, eth_sz, dot11_with_fcs, sizeof(dot11_with_fcs), &qlen) == 0);
+      memcpy(buf, dot11_with_fcs, 24u);
+      buf[0] = (uint8_t)((NW_IEEE80211_FC_DATA | NW_IEEE80211_STYPE_QOS_DATA) & 0xffu);
+      buf[1] = 0x00u;
+      buf[24] = 0x00u; buf[25] = 0x00u; /* QoS Control */
+      memcpy(buf + 26u, dot11_with_fcs + 24u, qlen - 24u);
+      size_t total_len = 26u + (qlen - 24u) + trail;
+      memset(buf + 26u + (qlen - 24u), 0xa5, trail);
+      elen = 0;
+      CHECK(nw_awdl_data_decap(buf, total_len, eth_out, sizeof(eth_out), &elen) == 0);
+      CHECK(elen == eth_sz);
+      CHECK(memcmp(eth_out, eth_in, eth_sz) == 0);
+    }
+  }
+
+  /* Case 4: 原厂 macOS/iOS 发送 1485..1500 B IPv6 时外包 8 B RFC 1042/802.1H 长度头
+   * (PID 0x05dd..0x05ec < 0x0600) -> 实测 len=1535..1550 (及 +4 B FCS = 1554)，
+   * 以及内层含 14 B DA+SA+Len 的 802.3 包裹变体。 */
+  static const uint16_t dbl_ip6_sizes[2] = {1485u, 1500u};
+  static const uint8_t dbl_oui5[2] = {0x00u, 0xf8u};
+  for (size_t di = 0; di < 2u; di++) {
+    size_t ip_len = dbl_ip6_sizes[di];
+    size_t eth_sz = 14u + ip_len;
+    eth_in[18] = (uint8_t)((ip_len - 40u) >> 8);
+    eth_in[19] = (uint8_t)((ip_len - 40u) & 0xffu);
+    CHECK(nw_awdl_proto_init(&peer, peer_mac, 100u) == 0);
+    size_t qlen = 0;
+    CHECK(nw_awdl_data_encap(&peer, eth_in, eth_sz, dot11_with_fcs, sizeof(dot11_with_fcs), &qlen) == 0);
+    uint16_t inner_len = (uint16_t)(qlen - 24u); /* 16 + ip_len (1501 / 1516) */
+    CHECK(inner_len > 1500u && inner_len < 0x0600u);
+
+    for (size_t fi = 0; fi < 2u; fi++) {
+      size_t fcs_trail = fi == 0u ? 0u : 4u;
+      uint8_t dbl[26u + 8u + 8u + 8u + NW_AWDL_MAX_MTU + 8u];
+      memcpy(dbl, dot11_with_fcs, 24u);
+      dbl[0] = (uint8_t)((NW_IEEE80211_FC_DATA | NW_IEEE80211_STYPE_QOS_DATA) & 0xffu);
+      dbl[1] = 0x00u;
+      dbl[24] = 0x00u; dbl[25] = 0x00u;
+      dbl[26] = 0xaa; dbl[27] = 0xaa; dbl[28] = 0x03;
+      dbl[29] = 0x00; dbl[30] = 0x00; dbl[31] = dbl_oui5[di];
+      dbl[32] = (uint8_t)(inner_len >> 8);
+      dbl[33] = (uint8_t)(inner_len & 0xffu);
+      memcpy(dbl + 34u, dot11_with_fcs + 24u, inner_len);
+      memset(dbl + 34u + inner_len, 0xcc, fcs_trail);
+      size_t total_len = 34u + inner_len + fcs_trail;
+      if (ip_len == 1500u && fcs_trail == 0u) CHECK(total_len == 1550u);
+      elen = 0;
+      CHECK(nw_awdl_data_decap(dbl, total_len, eth_out, sizeof(eth_out), &elen) == 0);
+      CHECK(elen == eth_sz);
+      CHECK(memcmp(eth_out, eth_in, eth_sz) == 0);
+    }
+
+    /* 内层带 14 B DA+SA+Len 包裹的变体。 */
+    uint8_t full8023[26u + 8u + 14u + 8u + 8u + NW_AWDL_MAX_MTU];
+    uint16_t full_inner = (uint16_t)(14u + inner_len);
+    CHECK(full_inner < 0x0600u);
+    memcpy(full8023, dot11_with_fcs, 24u);
+    full8023[0] = (uint8_t)((NW_IEEE80211_FC_DATA | NW_IEEE80211_STYPE_QOS_DATA) & 0xffu);
+    full8023[1] = 0x00u;
+    full8023[24] = 0x00u; full8023[25] = 0x00u;
+    full8023[26] = 0xaa; full8023[27] = 0xaa; full8023[28] = 0x03;
+    full8023[29] = 0x00; full8023[30] = 0x00; full8023[31] = 0x00;
+    full8023[32] = (uint8_t)(full_inner >> 8);
+    full8023[33] = (uint8_t)(full_inner & 0xffu);
+    memcpy(full8023 + 34u, self_mac, 6u);
+    memcpy(full8023 + 40u, peer_mac, 6u);
+    full8023[46] = (uint8_t)(inner_len >> 8);
+    full8023[47] = (uint8_t)(inner_len & 0xffu);
+    memcpy(full8023 + 48u, dot11_with_fcs + 24u, inner_len);
+    elen = 0;
+    CHECK(nw_awdl_data_decap(full8023, 48u + inner_len, eth_out, sizeof(eth_out), &elen) == 0);
+    CHECK(elen == eth_sz);
+    CHECK(memcmp(eth_out, eth_in, eth_sz) == 0);
+  }
+}
+
+static void test_turbo_chanseq_follow_and_multi_slot_dwell(void) {
+  struct nw_awdl_proto p;
+  const uint8_t self_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+  const uint8_t peer_mac[6] = {0x02, 0xee, 0xff, 0x11, 0x22, 0x02};
+  CHECK(nw_awdl_proto_init(&p, self_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&p, "CN");
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+
+  /* 1. 4 槽空闲序列传给 set_chanseq_mhz() 后：idle 保持 4 槽，active 展开满 15 个 5 GHz 槽 + slot 8=6。 */
+  uint16_t sparse4[16] = {5745u, 0, 5745u, 0, 0, 0, 0, 0, 2437u, 0, 5745u, 0, 0, 0, 0, 0};
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, sparse4, 16u) == 0);
+  CHECK(p.idle_chanseq[1] == 0u && p.idle_chanseq[8] == 6u && p.idle_chanseq[15] == 0u);
+  for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    CHECK(p.active_chanseq[i] == (i == 8u ? 6u : 149u));
+  }
+
+  /* 无升级时 idle 多槽连续：slot 0 孤立 (idle[1]==0) -> 仅 1 槽剩余时长 <= 66 ms。 */
+  CHECK(nw_awdl_proto_multi_slot_dwell_ms(&p, 1000u, 8u) <= 66u);
+
+  /* 2. 注入在 ch 157 (5785 MHz) 关联路由器的原厂 Apple CN 对端并进入单播升级态：
+   *    - 社交锚点槽 0/2/10 保持 149，slot 8 保持 6；
+   *    - 其余 12 个数据扩展槽动态跟随 ch 157 (5785 MHz)，且连续多槽合并返回 ~328 ms (5 槽 3..7)。 */
+  struct nw_awdl_proto apple;
+  CHECK(nw_awdl_proto_init(&apple, peer_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&apple, "CN");
+  nw_awdl_proto_set_enabled(&apple, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  uint16_t apple_seq[16];
+  for (size_t i = 0u; i < 16u; ++i) {
+    if (i == 0u || i == 2u || i == 10u) apple_seq[i] = 5745u;
+    else if (i == 8u) apple_seq[i] = 2437u;
+    else apple_seq[i] = 5785u;
+  }
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&apple, apple_seq, 16u) == 0);
+  uint8_t psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  CHECK(nw_awdl_proto_build_psf(&apple, 1000000ULL, psf, sizeof(psf), &psf_len) == 0);
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(psf, psf_len, 5745u, -35, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&p, &meta, psf, psf_len, 1000u) == 0);
+
+  uint8_t syn[74] = {};
+  memcpy(syn, peer_mac, 6u);
+  memcpy(syn + 6u, self_mac, 6u);
+  syn[12] = 0x86; syn[13] = 0xdd; syn[14] = 0x60; syn[20] = 6u; syn[67] = 0x02u;
+  CHECK(nw_awdl_proto_note_tx_eth(&p, syn, sizeof(syn), 1005u));
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 1010u) == 5745u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 1010u) == 5745u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1010u) == 2437u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1010u) == 5745u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 1010u) == 5785u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 7u, 1010u) == 5785u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 11u, 1010u) == 5785u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 15u, 1010u) == 5785u);
+  /* 静态 active_chanseq 本身不被篡改。 */
+  CHECK(p.active_chanseq[3] == 149u);
+
+  /* 从 slot 3 开始，slots 3..7 连续 5 个槽在 5785 MHz -> multi_slot_dwell >= 300 ms。 */
+  uint64_t aw_s3 = (uint64_t)p.aw_base * NW_AWDL_AW_US + 3ULL * NW_AWDL_SLOT_US;
+  uint64_t t_s3_ms = (p.aw_epoch_us + 3ULL * NW_AWDL_SLOT_US + 500ULL) / 1000ULL;
+  (void)aw_s3;
+  uint32_t md = nw_awdl_proto_multi_slot_dwell_ms(&p, t_s3_ms, 8u);
+  CHECK(md >= 300u && md <= 340u);
+
+  /* 广播的 PSF TLV 0x12 同样携带动态 157 数据槽。 */
+  CHECK(nw_awdl_proto_build_psf(&p, (t_s3_ms) * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  const uint8_t *cv = NULL;
+  uint16_t cvl = 0u;
+  CHECK(find_tlv(psf, psf_len, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+  CHECK(cv[6u + 0u * 2u] == 149u && cv[6u + 3u * 2u] == 157u && cv[6u + 8u * 2u] == 6u);
+
+  /* 升级过期后回到 idle_chanseq。 */
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 1005u + NW_AWDL_ESCALATION_HOLD_MS + 10u) == 0u);
+}
+
+static void test_vht80_tlvs_opclass128_and_qos_encap(void) {
+  const uint8_t self_mac[6] = {0x02u, 0xaau, 0xbbu, 0xccu, 0x01u, 0x01u};
+  const uint8_t peer_mac[6] = {0x02u, 0xaau, 0xbbu, 0xccu, 0x02u, 0x02u};
+  struct nw_awdl_proto p, rx;
+  CHECK(nw_awdl_proto_init(&p, self_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&rx, peer_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&p, "CN");
+  nw_awdl_proto_set_country(&rx, "CN");
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&rx, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_vht80(&p, true, true);
+
+  uint8_t psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  CHECK(nw_awdl_proto_build_psf(&p, 1000000ULL, psf, sizeof(psf), &psf_len) == 0);
+
+  /* 验证 Opclass 128（5 GHz 槽）与 Opclass 81（ch 6 槽）。 */
+  const uint8_t *cv = NULL;
+  uint16_t cvl = 0u;
+  CHECK(find_tlv(psf, psf_len, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+  CHECK(cv[6u + 0u * 2u] == 149u && cv[6u + 0u * 2u + 1u] == NW_AWDL_OPCLASS_5G_80MHZ);
+  CHECK(cv[6u + 8u * 2u] == 6u && cv[6u + 8u * 2u + 1u] == 81u);
+
+  /* 验证 2SS HT TLV 0x07 与 14 B VHT TLV 0x11。 */
+  const uint8_t *ht = NULL;
+  uint16_t htl = 0u;
+  CHECK(find_tlv(psf, psf_len, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, &ht, &htl) && htl == 20u);
+  CHECK(ht[5] == 0xffu && ht[6] == 0xffu);
+  const uint8_t *vht = NULL;
+  uint16_t vhtl = 0u;
+  CHECK(find_tlv(psf, psf_len, NW_AWDL_TLV_IEEE80211_CNTNR, &vht, &vhtl) && vhtl == 14u);
+  CHECK(vht[0] == 0xbfu && vht[1] == 0x0cu);
+
+  /* 对端 ingest 后能解析出 VHT80 + 2SS 能力。 */
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(psf, psf_len, 5745u, -35, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&rx, &meta, psf, psf_len, 1000u) == 0);
+  CHECK(rx.peer_count == 1u);
+  CHECK(rx.peers[0].has_ht_caps && rx.peers[0].has_vht_caps);
+  CHECK(rx.peers[0].max_nss == 2u && rx.peers[0].chan_width_mhz == 80u);
+
+  /* 满 1500 MTU QoS Data 往返加解封装校验。 */
+  uint8_t eth_tx[14u + 1500u], dot11[NW_AWDL_MAX_DOT11_DATA_FRAME], eth_rx[14u + 1500u];
+  memcpy(eth_tx + 0u, peer_mac, 6u);
+  memcpy(eth_tx + 6u, self_mac, 6u);
+  eth_tx[12] = 0x86u; eth_tx[13] = 0xddu;
+  for (size_t i = 0u; i < 1500u; ++i) eth_tx[14u + i] = (uint8_t)(i & 0xffu);
+  eth_tx[14u] = 0x60u;
+  eth_tx[14u + 4u] = (uint8_t)((1500u - 40u) >> 8);
+  eth_tx[14u + 5u] = (uint8_t)((1500u - 40u) & 0xffu);
+
+  size_t dlen = 0u, rlen = 0u;
+  CHECK(nw_awdl_data_encap_qos(&p, eth_tx, sizeof(eth_tx), 0u, dot11, sizeof(dot11), &dlen) == 0);
+  CHECK((dot11[0] & 0x88u) == 0x88u); /* QoS Data */
+  CHECK(nw_awdl_data_decap(dot11, dlen, eth_rx, sizeof(eth_rx), &rlen) == 0);
+  CHECK(rlen == sizeof(eth_tx) && memcmp(eth_tx, eth_rx, sizeof(eth_tx)) == 0);
+
+  /* 回归校验：VHT80 硬件数据面激活期间，slot 8 必须锁驻 5 GHz 主社交信道，不可跳去 2.4 GHz ch6。 */
+  p.escalate_until_ms = 20000u;
+  p.xfer_lock_until_ms = 20000u;
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 5745u);
+  /* 关闭 suppress_ch6_in_xfer 后恢复 ch6 社交槽。 */
+  nw_awdl_proto_set_vht80(&p, false, false);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 2437u);
+
+  /* 5.07b：未升级（空闲）态。默认仍通告稀疏 idle 序列（slot 8 = ch6，空槽 = 0）。 */
+  p.escalate_until_ms = 0u;
+  p.xfer_lock_until_ms = 0u;
+  for (size_t i = 0u; i < NW_AWDL_MAX_PEERS; ++i) p.peers[i].escalate_until_ms = 0u;
+  nw_awdl_proto_set_vht80(&p, true, true);
+  CHECK(!nw_awdl_proto_is_escalated(&p, 1000u));
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == nw_awdl_chan_to_freq(p.idle_chanseq[8]));
+  /* HWDP 锁驻 5 GHz：空闲态 16 槽全部如实通告 5 GHz 主社交信道。 */
+  p.hwdp_5g_lock = true;
+  for (uint8_t s8 = 0u; s8 < NW_AWDL_CHANSEQ_LEN; ++s8) CHECK(nw_awdl_proto_slot_freq_mhz(&p, s8, 1000u) == 5745u);
+  /* 锁有效但 VHT80/suppress 关闭（非 HWDP）时不生效。 */
+  nw_awdl_proto_set_vht80(&p, false, false);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == nw_awdl_chan_to_freq(p.idle_chanseq[8]));
+  p.hwdp_5g_lock = false;
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -1655,6 +1947,9 @@ int main(void) {
   test_peer_ready_on_chan_and_slot8_fallback();
   test_cd88as_clock_sync_and_transfer_escalation();
   test_cd88at_chanseq_update_and_sync_outlier();
+  test_native_wifi_full_mtu_fcs_and_htc();
+  test_turbo_chanseq_follow_and_multi_slot_dwell();
+  test_vht80_tlvs_opclass128_and_qos_encap();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

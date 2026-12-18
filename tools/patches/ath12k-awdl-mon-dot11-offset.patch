@@ -1,0 +1,23 @@
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2643,14 +2643,15 @@
+ 							u32 rlen = 0;
+ 							bool rok = true;
+ 							for (cur = head; cur; cur = cur->next) {
+-								if (cur->len <= hdr_off ||
+-								    rlen + (cur->len - hdr_off) > 4096) {
++								u32 cur_off = (cur == head) ? hdr_off : ab->hal.hal_desc_sz;
++								if (cur->len <= cur_off ||
++								    rlen + (cur->len - cur_off) > 4096) {
+ 									rok = false;
+ 									break;
+ 								}
+-								memcpy(reasm + rlen, cur->data + hdr_off,
+-								       cur->len - hdr_off);
+-								rlen += cur->len - hdr_off;
++								memcpy(reasm + rlen, cur->data + cur_off,
++								       cur->len - cur_off);
++								rlen += cur->len - cur_off;
+ 							}
+ 							if (rok && rlen > 0) {
+ 								if (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW &&

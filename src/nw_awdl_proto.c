@@ -72,6 +72,21 @@ uint8_t nw_awdl_freq_to_opclass(uint32_t freq_mhz) {
   return 0u;
 }
 
+uint8_t nw_awdl_freq_to_opclass_bw(uint32_t freq_mhz, uint8_t bw_mhz) {
+  if (bw_mhz >= 80u &&
+      ((freq_mhz >= 5180u && freq_mhz <= 5240u) ||
+       (freq_mhz >= 5745u && freq_mhz <= 5825u))) {
+    return NW_AWDL_OPCLASS_5G_80MHZ;
+  }
+  return nw_awdl_freq_to_opclass(freq_mhz);
+}
+
+void nw_awdl_proto_set_vht80(struct nw_awdl_proto *proto, bool enable, bool suppress_ch6) {
+  if (!proto) return;
+  proto->vht80_enabled = enable;
+  proto->suppress_ch6_in_xfer = suppress_ch6;
+}
+
 void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]) {
   if (!mac || !out_ipv6) return;
   memset(out_ipv6, 0, 16u);
@@ -136,60 +151,45 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
    * This guarantees non-zero overlap slots with Apple peers in Low Power and
    * Discovery schedules even before the first peer frame triggers Master sync. */
   if (is_country_cn(proto->country_code)) {
-    /* China (CN): ch 6 (slot 8) + ch 149 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
+    /* China (CN): idle 4 槽省电（6/149）；active 填满 15 个 5 GHz 槽 + slot 8 = ch 6。 */
     proto->idle_chanseq[0] = 149u;
     proto->idle_chanseq[2] = 149u;
     proto->idle_chanseq[8] = 6u;
     proto->idle_chanseq[10] = 149u;
 
-    proto->active_chanseq[0] = 149u;
-    proto->active_chanseq[1] = 149u;
-    proto->active_chanseq[2] = 149u;
-    proto->active_chanseq[3] = 149u;
-    proto->active_chanseq[8] = 6u;
-    proto->active_chanseq[9] = 149u;
-    proto->active_chanseq[10] = 149u;
-    proto->active_chanseq[11] = 149u;
+    for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      proto->active_chanseq[i] = (i == 8u) ? 6u : 149u;
+    }
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
   } else if (is_country_ch44_primary_only(proto->country_code)) {
-    /* EU / JP: ch 6 (slot 8) + ch 44 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
+    /* EU / JP: idle ch 6 + ch 44；active 填满 15 个 5 GHz 槽 + slot 8 = ch 6。 */
     proto->idle_chanseq[0] = 44u;
     proto->idle_chanseq[2] = 44u;
     proto->idle_chanseq[8] = 6u;
     proto->idle_chanseq[10] = 44u;
 
-    proto->active_chanseq[0] = 44u;
-    proto->active_chanseq[1] = 44u;
-    proto->active_chanseq[2] = 44u;
-    proto->active_chanseq[3] = 44u;
-    proto->active_chanseq[8] = 6u;
-    proto->active_chanseq[9] = 44u;
-    proto->active_chanseq[10] = 44u;
-    proto->active_chanseq[11] = 44u;
+    for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      proto->active_chanseq[i] = (i == 8u) ? 6u : 44u;
+    }
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   } else if (is_country_us_ca(proto->country_code)) {
-    /* US / CA: ch 44 (slots 0, 2), ch 6 (slot 8), ch 149 (slot 10). */
+    /* US / CA: idle ch 44 / 6 / 149；active 填满 slots 0..7=44, slot 8=6, slots 9..15=149。 */
     proto->idle_chanseq[0] = 44u;
     proto->idle_chanseq[2] = 44u;
     proto->idle_chanseq[8] = 6u;
     proto->idle_chanseq[10] = 149u;
 
-    proto->active_chanseq[0] = 44u;
-    proto->active_chanseq[1] = 44u;
-    proto->active_chanseq[2] = 44u;
-    proto->active_chanseq[3] = 44u;
-    proto->active_chanseq[8] = 6u;
-    proto->active_chanseq[9] = 149u;
-    proto->active_chanseq[10] = 149u;
-    proto->active_chanseq[11] = 149u;
+    for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      if (i < 8u) proto->active_chanseq[i] = 44u;
+      else if (i == 8u) proto->active_chanseq[i] = 6u;
+      else proto->active_chanseq[i] = 149u;
+    }
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   } else {
-    /* World / unset ("XX"): ch 44 (slot 0), ch 149 (slots 2, 10), ch 6 (slot 8).
-     * Overlaps Apple CN Low Power/Discovery on all 3 slots (2=149, 8=6, 10=149)
-     * and Apple US/EU Discovery on slots 0=44 & 8=6 before any 11d beacon. */
+    /* World / unset ("XX"): idle ch 44 / 149 / 6；active 填满 15 个 5 GHz 槽 + slot 8=6。 */
     proto->idle_chanseq[0] = 44u;
     proto->idle_chanseq[2] = 149u;
     proto->idle_chanseq[8] = 6u;
@@ -197,12 +197,9 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
 
     proto->active_chanseq[0] = 44u;
     proto->active_chanseq[1] = 44u;
-    proto->active_chanseq[2] = 149u;
-    proto->active_chanseq[3] = 149u;
-    proto->active_chanseq[8] = 6u;
-    proto->active_chanseq[9] = 149u;
-    proto->active_chanseq[10] = 149u;
-    proto->active_chanseq[11] = 149u;
+    for (size_t i = 2u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      proto->active_chanseq[i] = (i == 8u) ? 6u : 149u;
+    }
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
   }
@@ -339,19 +336,19 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
     non_zero++;
   }
   memcpy(proto->idle_chanseq, next, sizeof(next));
-  if (non_zero >= 4u) {
+  if (non_zero > 4u) {
     memcpy(proto->active_chanseq, next, sizeof(next));
   } else if (last_5g != 0u) {
     uint8_t ch5 = nw_awdl_freq_to_chan(last_5g);
-    memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
-    proto->active_chanseq[0] = has_ch6 ? 6u : ch5;
-    proto->active_chanseq[1] = ch5;
-    proto->active_chanseq[2] = ch5;
-    proto->active_chanseq[3] = ch5;
-    proto->active_chanseq[8] = has_ch6 ? 6u : ch5;
-    proto->active_chanseq[9] = ch5;
-    proto->active_chanseq[10] = ch5;
-    proto->active_chanseq[11] = ch5;
+    memcpy(proto->active_chanseq, next, sizeof(next));
+    for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      if (i == 8u) {
+        if (proto->active_chanseq[i] == 0u)
+          proto->active_chanseq[i] = has_ch6 ? 6u : ch5;
+      } else if (proto->active_chanseq[i] == 0u) {
+        proto->active_chanseq[i] = ch5;
+      }
+    }
   }
   memcpy(proto->configured_idle_chanseq, proto->idle_chanseq, sizeof(proto->configured_idle_chanseq));
   memcpy(proto->configured_active_chanseq, proto->active_chanseq, sizeof(proto->configured_active_chanseq));
@@ -475,11 +472,70 @@ bool nw_awdl_proto_is_escalated(const struct nw_awdl_proto *proto, uint64_t now_
   return false;
 }
 
+static uint8_t effective_slot_chan(const struct nw_awdl_proto *proto, uint8_t idx, uint64_t now_ms) {
+  idx = (uint8_t)(idx % NW_AWDL_CHANSEQ_LEN);
+  /* HWDP 锁驻 5 GHz（hwdp_5g_lock）时射频 16 槽都在 5 GHz：空闲态也走下方 suppress 分支如实通告，
+   * 否则对端只在稀疏 idle 槽（CN 实测仅 slot 2/10）给我们发帧，握手重传、接收只有 ~4 MiB/s。 */
+  if (!nw_awdl_proto_is_escalated(proto, now_ms) &&
+      !(proto->hwdp_5g_lock && proto->suppress_ch6_in_xfer)) {
+    return proto->idle_chanseq[idx];
+  }
+  /* 优先定位处于单播传输升级期的活跃对端，供 slot 8 抑制与数据槽跟随共用。 */
+  const struct nw_awdl_peer *best_xfer = NULL;
+  for (size_t i = 0u; i < NW_AWDL_MAX_PEERS; ++i) {
+    const struct nw_awdl_peer *p = &proto->peers[i];
+    if (!p->in_use || !p->has_chanseq || p->escalate_until_ms <= now_ms) continue;
+    if (!best_xfer || p->last_seen_ms > best_xfer->last_seen_ms) {
+      best_xfer = p;
+    }
+  }
+  /* 硬件 VHT80 数据面激活期间（suppress_ch6_in_xfer）：
+   * - 空闲/发现/握手期（xfer_lock_until_ms <= now_ms）：全部 16 槽锁驻本国 5 GHz 主社交信道
+   *   （CN/US ch149=5745 MHz），0 次切频，确保 Finder 秒出设备与稳定握手；
+   * - 批量传输锁定期（xfer_lock_until_ms > now_ms）：全部 16 槽统一锁驻活跃对端出现频次最高的
+   *   5 GHz 非 DFS 数据信道（例如关联在 ch157=5785 MHz 的对端），全程仅切频 1 次并在传输结束
+   *   2.5s 后切回 5745，既消除每 64ms 切频停顿，又与对端 82%–100% 同频跑满 VHT80 速率。 */
+  if (proto->suppress_ch6_in_xfer) {
+    if (proto->xfer_lock_until_ms > now_ms && best_xfer) {
+      uint8_t best_ch = 0u;
+      uint8_t best_cnt = 0u;
+      for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        uint8_t ch = best_xfer->chanseq[i];
+        uint32_t f = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (f < 5180u || !nw_awdl_is_supported_channel(f)) continue;
+        uint8_t cnt = 0u;
+        for (size_t j = 0u; j < NW_AWDL_CHANSEQ_LEN; ++j) {
+          if (best_xfer->chanseq[j] == ch) cnt++;
+        }
+        if (cnt > best_cnt) {
+          best_cnt = cnt;
+          best_ch = ch;
+        }
+      }
+      if (best_ch != 0u) return best_ch;
+    }
+    uint8_t mch = nw_awdl_proto_master_channel(proto);
+    if (mch != 0u) return mch;
+  }
+  /* 社交锚点槽（0, 2, 8, 10）始终坚守本国社交信道以维持多对端发现与 Master 同步。 */
+  if (idx == 0u || idx == 2u || idx == 8u || idx == 10u) {
+    if (proto->active_chanseq[idx] != 0u) return proto->active_chanseq[idx];
+  }
+  /* 其余 12 个数据扩展槽：若当前有处于单播传输升级期的对端且其在 idx 槽驻留受支持的 5 GHz 非 DFS 信道，
+   * 动态跟随对端信道，消除异频关联对端导致的 75% 槽位失联与盲区。 */
+  if (best_xfer) {
+    uint8_t pch = best_xfer->chanseq[idx];
+    uint32_t pfreq = pch ? nw_awdl_chan_to_freq(pch) : 0u;
+    if (pfreq >= 5180u && nw_awdl_is_supported_channel(pfreq)) {
+      return pch;
+    }
+  }
+  return proto->active_chanseq[idx];
+}
+
 uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t slot, uint64_t now_ms) {
   if (!proto || !proto->enabled) return 0u;
-  uint8_t idx = (uint8_t)(slot % NW_AWDL_CHANSEQ_LEN);
-  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
-  uint8_t ch = seq[idx];
+  uint8_t ch = effective_slot_chan(proto, slot, now_ms);
   return ch ? nw_awdl_chan_to_freq(ch) : 0u;
 }
 
@@ -506,8 +562,7 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
   uint64_t now_us = now_ms * 1000ULL;
   uint64_t aw = nw_awdl_proto_aw_index(proto, now_us);
   uint8_t slot = (uint8_t)((aw / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN);
-  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
-  uint8_t ch = seq[slot];
+  uint8_t ch = effective_slot_chan(proto, slot, now_ms);
   if (ch == 0u) return 0u;
   uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
   uint64_t into_aw_us = delta_us % NW_AWDL_AW_US;
@@ -515,6 +570,29 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
   uint64_t dwell = (left_us + 999u) / 1000ULL;
   if (dwell < 20u) dwell = 20u;
   if (dwell > NW_AWDL_SLOT_US / 1000u + 1u) dwell = NW_AWDL_SLOT_US / 1000u + 1u;
+  return (uint32_t)dwell;
+}
+
+uint32_t nw_awdl_proto_multi_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms, uint8_t max_slots) {
+  if (!proto || !proto->enabled) return 0u;
+  if (max_slots < 1u) max_slots = 1u;
+  if (max_slots > 8u) max_slots = 8u;
+  uint64_t now_us = now_ms * 1000ULL;
+  uint64_t aw = nw_awdl_proto_aw_index(proto, now_us);
+  uint8_t cur_slot = (uint8_t)((aw / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN);
+  uint32_t f0 = nw_awdl_proto_slot_freq_mhz(proto, cur_slot, now_ms);
+  if (f0 == 0u) return 0u;
+  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
+  uint64_t into_aw_us = delta_us % NW_AWDL_AW_US;
+  uint64_t left_us = (uint64_t)(NW_AWDL_SLOT_AWS - (aw % NW_AWDL_SLOT_AWS)) * NW_AWDL_AW_US - into_aw_us;
+  for (uint8_t k = 1u; k < max_slots; ++k) {
+    uint8_t nslot = (uint8_t)((cur_slot + k) % NW_AWDL_CHANSEQ_LEN);
+    if (nw_awdl_proto_slot_freq_mhz(proto, nslot, now_ms) != f0) break;
+    left_us += NW_AWDL_SLOT_US;
+  }
+  uint64_t dwell = (left_us + 999u) / 1000ULL;
+  if (dwell < 20u) dwell = 20u;
+  if (dwell > 540u) dwell = 540u;
   return (uint32_t)dwell;
 }
 
@@ -542,8 +620,8 @@ uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint
   return 0u;
 }
 
-bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
-                                      uint32_t freq_mhz, uint64_t now_us) {
+bool nw_awdl_proto_peer_ready_on_chan_ex(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                         uint32_t freq_mhz, uint64_t now_us, bool strict_next_8ms) {
   if (!proto || !da || (da[0] & 0x01u) != 0u) return true;
   uint8_t ch = nw_awdl_freq_to_chan(freq_mhz);
   if (ch == 0u) return false;
@@ -556,17 +634,25 @@ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const u
   }
   if (!peer || !peer->has_chanseq) return true;
   bool has_common = false;
+  uint64_t now_ms = now_us / 1000ULL;
   for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
     uint8_t pch = peer->chanseq[i];
-    if (pch != 0u && (pch == proto->active_chanseq[i] || pch == proto->idle_chanseq[i])) {
+    if (pch != 0u && (pch == effective_slot_chan(proto, (uint8_t)i, now_ms) || pch == proto->idle_chanseq[i])) {
       has_common = true;
       break;
     }
   }
   if (!has_common) return true;
   uint8_t s_now = nw_awdl_proto_slot_at(proto, now_us);
+  if (peer->chanseq[s_now] != ch) return false;
+  if (!strict_next_8ms) return true;
   uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 8000ULL);
-  return peer->chanseq[s_now] == ch && peer->chanseq[s_end] == ch;
+  return peer->chanseq[s_end] == ch;
+}
+
+bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                      uint32_t freq_mhz, uint64_t now_us) {
+  return nw_awdl_proto_peer_ready_on_chan_ex(proto, da, freq_mhz, now_us, true);
 }
 
 /* Which of our slots (current one +-2) the sender's own sequence puts on the channel this frame arrived on. */
@@ -699,7 +785,18 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
 }
 
 bool nw_awdl_proto_note_rx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  if (proto && proto->enabled && eth && len >= 14u) {
+    nw_awdl_proto_touch_peer(proto, eth + 6u, now_ms);
+  }
   return note_eth_escalation(proto, eth, len, now_ms, false);
+}
+
+void nw_awdl_proto_touch_peer(struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_ms) {
+  if (!proto || !proto->enabled || !mac) return;
+  struct nw_awdl_peer *peer = find_peer(proto, mac);
+  if (peer && now_ms > peer->last_seen_ms) {
+    peer->last_seen_ms = now_ms;
+  }
 }
 
 static struct nw_awdl_peer *find_or_alloc_peer(struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_ms) {
@@ -847,6 +944,44 @@ static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
         if (l >= 2u) {
           peer->version = v[0];
           peer->devclass = v[1];
+        }
+        break;
+      }
+      case NW_AWDL_TLV_ENH_DATA_RATE_CAPS: {
+        if (l >= 8u) {
+          size_t cp = l < sizeof(peer->ht_caps) ? l : sizeof(peer->ht_caps);
+          memcpy(peer->ht_caps, v, cp);
+          peer->has_ht_caps = true;
+          if (peer->max_nss < 1u) peer->max_nss = 1u;
+          if (l >= 7u && v[6] != 0u && peer->max_nss < 2u) peer->max_nss = 2u;
+          if (peer->chan_width_mhz < 40u) {
+            peer->chan_width_mhz = (get_le16(v + 2u) & 0x0002u) ? 40u : 20u;
+          }
+        }
+        break;
+      }
+      case NW_AWDL_TLV_IEEE80211_CNTNR: {
+        size_t off = 0u;
+        while (off + 2u <= l) {
+          uint8_t eid = v[off];
+          uint8_t elen = v[off + 1u];
+          if (eid == 191u && elen == 12u && off + 14u <= l) {
+            memcpy(peer->vht_caps, v + off, 14u);
+            peer->has_vht_caps = true;
+            peer->chan_width_mhz = 80u;
+            uint16_t rx_mcs = get_le16(v + off + 6u);
+            uint8_t nss = 1u;
+            for (uint8_t s = 0u; s < 4u; ++s) {
+              if (((rx_mcs >> (s * 2u)) & 0x3u) != 0x3u) nss = (uint8_t)(s + 1u);
+            }
+            if (nss > peer->max_nss) peer->max_nss = nss;
+            break;
+          }
+          if (off + 2u + (size_t)elen <= l && eid != 0u) {
+            off += 2u + (size_t)elen;
+          } else {
+            off++;
+          }
         }
         break;
       }
@@ -1092,6 +1227,23 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         adopted_active[10] = reg_5g;
         active_used += 2u;
       }
+      /* 当 Master 自身处于多槽活跃态（>= 8 个非零槽，如连了路由器的 Apple 设备）时，展开我方其余非 slot-8 活跃空槽，
+       * 为本机默认与回退提供 15/16 5 GHz 覆盖；低功耗稀疏 Master（< 8 槽）则维持原稀疏槽。 */
+      uint8_t peer_nonzero = 0u;
+      for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        if (best_peer->chanseq[i] != 0u) peer_nonzero++;
+      }
+      if (peer_nonzero >= 8u) {
+        uint8_t fill_5g = (pref_5g != 0u) ? nw_awdl_freq_to_chan(pref_5g) : reg_5g;
+        if (fill_5g != 0u) {
+          for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+            if (i != 8u && adopted_active[i] == 0u) {
+              adopted_active[i] = fill_5g;
+              active_used++;
+            }
+          }
+        }
+      }
       /* First pass for idle: prioritize Apple's canonical Low-Power/Discovery social slots (0, 2, 8, 10). */
       static const uint8_t kCanonicalIdleSlots[4] = {0u, 2u, 8u, 10u};
       for (size_t k = 0; k < 4u && idle_used < 4u; ++k) {
@@ -1282,7 +1434,7 @@ static bool tlvs_find_type(const uint8_t *tlvs, size_t len, uint8_t target_type,
   return false;
 }
 
-static void encode_chanseq_body(const uint8_t seq[NW_AWDL_CHANSEQ_LEN], uint8_t out[6u + NW_AWDL_CHANSEQ_LEN * 2u]) {
+static void encode_chanseq_body_bw(const uint8_t seq[NW_AWDL_CHANSEQ_LEN], uint8_t out[6u + NW_AWDL_CHANSEQ_LEN * 2u], uint8_t bw_mhz) {
   memset(out, 0, 6u + NW_AWDL_CHANSEQ_LEN * 2u);
   out[0] = (uint8_t)(NW_AWDL_CHANSEQ_LEN - 1u);
   out[1] = NW_AWDL_CHANSEQ_ENC_OPCLASS; /* 3 = Apple IEEE opclass encoding */
@@ -1292,7 +1444,7 @@ static void encode_chanseq_body(const uint8_t seq[NW_AWDL_CHANSEQ_LEN], uint8_t 
   for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
     uint8_t ch = seq[i];
     out[6u + i * 2u] = ch;
-    out[6u + i * 2u + 1u] = ch ? nw_awdl_freq_to_opclass(nw_awdl_chan_to_freq(ch)) : 0u;
+    out[6u + i * 2u + 1u] = ch ? nw_awdl_freq_to_opclass_bw(nw_awdl_chan_to_freq(ch), bw_mhz) : 0u;
   }
 }
 
@@ -1307,10 +1459,14 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   size_t tlv_cap = max_frame - NW_AWDL_MIN_ACTION_FRAME_LEN;
   size_t tlen = 0u;
 
-  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
+  uint8_t eff_seq[NW_AWDL_CHANSEQ_LEN];
+  for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    eff_seq[i] = effective_slot_chan(proto, (uint8_t)i, now_ms);
+  }
   uint8_t master_ch = nw_awdl_proto_master_channel(proto);
   uint8_t cs_v[6u + NW_AWDL_CHANSEQ_LEN * 2u];
-  encode_chanseq_body(seq, cs_v);
+  uint8_t bw_mhz = (proto->vht80_enabled && !(proto->omit_mask & NW_AWDL_OMIT_OPCLASS_80)) ? 80u : 20u;
+  encode_chanseq_body_bw(eff_seq, cs_v, bw_mhz);
 
   /* 1. Synchronization Parameters TLV (0x04, 33 B sync header + 38 B embedded ChanSeq = 71 B) */
   uint8_t sync_v[33u + sizeof(cs_v)];
@@ -1321,7 +1477,7 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   uint64_t into_aw_us = (now_us >= proto->aw_epoch_us ? now_us - proto->aw_epoch_us : 0u) % NW_AWDL_AW_US;
   uint64_t into_slot_us = (cur_aw % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US + into_aw_us;
   uint16_t tx_down = (uint16_t)((NW_AWDL_SLOT_US - into_slot_us + 1023u) / 1024u);
-  uint8_t next_ch = seq[((cur_aw / NW_AWDL_SLOT_AWS) + 1u) % NW_AWDL_CHANSEQ_LEN];
+  uint8_t next_ch = eff_seq[((cur_aw / NW_AWDL_SLOT_AWS) + 1u) % NW_AWDL_CHANSEQ_LEN];
   proto->aw_seq = (uint16_t)cur_aw;
   sync_v[0] = next_ch ? next_ch : master_ch;  /* next AW channel */
   put_le16(sync_v + 1u, tx_down);              /* tx_down_counter */
@@ -1406,10 +1562,31 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   if (!(proto->omit_mask & NW_AWDL_OMIT_HT_CAPS)) {
     uint8_t ht[20];
     memset(ht, 0, sizeof(ht));
-    put_le16(ht + 2u, 0x002cu); /* SM PS disabled (bits 2-3), SGI 20 MHz (bit 5) */
-    ht[4] = 0x00u;              /* A-MPDU: 8 KB, no spacing restriction */
-    ht[5] = 0xffu;              /* RX MCS bitmask: MCS 0-7 */
+    if (proto->vht80_enabled) {
+      put_le16(ht + 2u, 0x006eu); /* 40 MHz + SM PS disabled + SGI 20/40 */
+      ht[4] = 0x17u;              /* A-MPDU: 64 KB (3), min MPDU spacing 2 us (5 -> 0x17) */
+      ht[5] = 0xffu;              /* RX MCS bitmask: MCS 0-7 */
+      ht[6] = 0xffu;              /* RX MCS bitmask: MCS 8-15 (2SS) */
+    } else {
+      put_le16(ht + 2u, 0x002cu); /* SM PS disabled (bits 2-3), SGI 20 MHz (bit 5) */
+      ht[4] = 0x00u;              /* A-MPDU: 8 KB, no spacing restriction */
+      ht[5] = 0xffu;              /* RX MCS bitmask: MCS 0-7 */
+    }
     if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, ht, sizeof(ht)) != 0) return -1;
+  }
+
+  /* 5c. 802.11 VHT Capabilities IE TLV (0x11, 14 B): 2SS VHT80 SGI80 RX/TX MCS 0-9 (866.7 Mbps). */
+  if (proto->vht80_enabled && !(proto->omit_mask & NW_AWDL_OMIT_VHT_CAPS)) {
+    uint8_t vht[14];
+    memset(vht, 0, sizeof(vht));
+    vht[0] = 0xbfu; /* Element ID 191: VHT Capabilities */
+    vht[1] = 0x0cu; /* Length 12 */
+    put_le32(vht + 2u, 0x038001b2u); /* MaxMPDU=11454 | RXLDPC | SGI80 | TXSTBC | RXSTBC1 | MaxAMPDUexp=7 */
+    put_le16(vht + 6u, 0xfffau);     /* RX MCS Map: 2SS MCS 0-9 */
+    put_le16(vht + 8u, 0x0363u);     /* RX Highest: 867 Mbps */
+    put_le16(vht + 10u, 0xfffau);    /* TX MCS Map: 2SS MCS 0-9 */
+    put_le16(vht + 12u, 0x0363u);    /* TX Highest: 867 Mbps */
+    if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_IEEE80211_CNTNR, vht, sizeof(vht)) != 0) return -1;
   }
 
   /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv).
@@ -1583,6 +1760,134 @@ int nw_awdl_data_encap(struct nw_awdl_proto *proto, const uint8_t *eth_frame, si
   return 0;
 }
 
+int nw_awdl_data_encap_qos(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
+                           uint8_t tid, uint8_t *out_dot11, size_t out_cap, size_t *out_len) {
+  if (!proto || !eth_frame || !out_dot11 || !out_len) return -1;
+  if (eth_len < 14u || eth_len > NW_AWDL_MAX_ETH_FRAME) return -1;
+
+  size_t payload_len = eth_len - 14u;
+  size_t total = NW_IEEE80211_HDR_LEN + 2u + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + payload_len;
+  if (total > out_cap) return -1;
+
+  uint16_t ethertype = get_be16(eth_frame + 12u);
+
+  /* 802.11 QoS Data Header (26 B, ToDS=0, FromDS=0, HW TCL will strip QoS Ctl on NATIVE_WIFI or keep on RAW) */
+  put_le16(out_dot11 + 0u, (uint16_t)(NW_IEEE80211_FC_DATA | NW_IEEE80211_STYPE_QOS_DATA));
+  put_le16(out_dot11 + 2u, 0u);
+  memcpy(out_dot11 + 4u, eth_frame + 0u, 6u);         /* Addr1 = DA */
+  memcpy(out_dot11 + 10u, proto->self_mac, 6u);       /* Addr2 = SA */
+  memcpy(out_dot11 + 16u, nw_awdl_default_bssid, 6u); /* Addr3 = AWDL BSSID */
+  put_le16(out_dot11 + 22u, (uint16_t)((proto->data_seq & 0x0fffu) << 4));
+  put_le16(out_dot11 + 24u, (uint16_t)(tid & 0x07u));
+
+  /* Apple AWDL LLC/SNAP header: AA AA 03 00 17 F2 08 00 */
+  uint8_t *llc = out_dot11 + NW_IEEE80211_HDR_LEN + 2u;
+  llc[0] = 0xaau;
+  llc[1] = 0xaau;
+  llc[2] = 0x03u;
+  llc[3] = NW_AWDL_OUI_0;
+  llc[4] = NW_AWDL_OUI_1;
+  llc[5] = NW_AWDL_OUI_2;
+  llc[6] = NW_AWDL_ACTION_TYPE;
+  llc[7] = 0x00u;
+
+  /* 8-byte Apple AWDL Data Subheader */
+  uint8_t *sub = llc + NW_AWDL_LLC_LEN;
+  sub[0] = 0x03u;
+  sub[1] = 0x04u;
+  put_le16(sub + 2u, proto->data_seq++);
+  sub[4] = 0x00u;
+  sub[5] = 0x00u;
+  put_be16(sub + 6u, ethertype);
+
+  if (payload_len > 0u) {
+    memcpy(sub + NW_AWDL_DATA_SUBHDR_LEN, eth_frame + 14u, payload_len);
+  }
+  *out_len = total;
+  proto->stats.tx_data++;
+  return 0;
+}
+
+int nw_awdl_llc_payload_to_eth(const uint8_t da[6], const uint8_t sa[6],
+                               const uint8_t *llc, size_t llc_len,
+                               uint8_t *out_eth, size_t out_cap, size_t *out_len) {
+  if (!da || !sa || !llc || !out_eth || !out_len) return -1;
+  if (llc_len < NW_AWDL_LLC_LEN) return -1;
+  if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) return -1;
+
+  /* 原厂 macOS/iOS 802.11 TX 桥在内层 802.3 AWDL 载荷 > 1500 B（即 IPv6 1485..1500 B，
+   * 内层长度 1501..1516 B = 0x05dd..0x05ec < 0x0600）或 A-MSDU 子帧中，会在内层 LLC/SNAP
+   * 前包裹一层 8 B RFC 1042 / 802.1H 头（SNAP PID 为内层 802.3 字节长度 < 0x0600）。 */
+  if (llc_len >= 16u &&
+      llc[3] == 0x00u && llc[4] == 0x00u && (llc[5] == 0x00u || llc[5] == 0xf8u)) {
+    uint16_t outer_pid = get_be16(llc + 6u);
+    if (outer_pid >= 16u && outer_pid < 0x0600u) {
+      size_t avail = llc_len - 8u;
+      size_t inner_len = (size_t)outer_pid < avail ? (size_t)outer_pid : avail;
+      if (inner_len >= 16u &&
+          llc[8] == 0xaau && llc[9] == 0xaau && llc[10] == 0x03u) {
+        llc += 8u;
+        llc_len = inner_len;
+      } else if (inner_len >= 14u + 16u &&
+                 llc[22] == 0xaau && llc[23] == 0xaau && llc[24] == 0x03u) {
+        da = llc + 8u;
+        sa = llc + 14u;
+        llc += 22u;
+        llc_len = inner_len - 14u;
+      }
+    }
+  }
+
+  uint16_t ethertype = 0u;
+  const uint8_t *payload = NULL;
+  size_t payload_len = 0u;
+
+  if (llc[3] == NW_AWDL_OUI_0 && llc[4] == NW_AWDL_OUI_1 && llc[5] == NW_AWDL_OUI_2 &&
+      llc[6] == NW_AWDL_ACTION_TYPE && llc[7] == 0x00u) {
+    /* Apple AWDL LLC/SNAP + 8 字节 AWDL 数据子头 */
+    if (llc_len < NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN) return -1;
+    const uint8_t *sub = llc + NW_AWDL_LLC_LEN;
+    ethertype = get_be16(sub + 6u);
+    payload = sub + NW_AWDL_DATA_SUBHDR_LEN;
+    payload_len = llc_len - (NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN);
+  } else if (llc[3] == 0x00u && llc[4] == 0x00u && (llc[5] == 0x00u || llc[5] == 0xf8u) &&
+             get_be16(llc + 6u) >= 0x0600u) {
+    /* 标准 RFC 1042 / 802.1H LLC/SNAP 解封装（例如直传 IPv6 0x86DD） */
+    ethertype = get_be16(llc + 6u);
+    payload = llc + NW_AWDL_LLC_LEN;
+    payload_len = llc_len - NW_AWDL_LLC_LEN;
+  } else {
+    return -1;
+  }
+
+  /* NATIVE_WIFI 模式下硬件 DMA 可能保留 4 B FCS、5 B monitor dot11 偏移或对齐填充（<= 32 B），
+   * 导致满 1500 B MTU 报文呈现 1504–1509 B；依据 IPv6/IPv4 头部自带精确载荷长度裁去尾部冗余字节。 */
+  if (ethertype == 0x86ddu && payload_len >= 40u && (payload[0] >> 4) == 6u) {
+    size_t ip6_total = 40u + (size_t)get_be16(payload + 4u);
+    if (ip6_total <= payload_len && (payload_len - ip6_total) <= 32u) {
+      payload_len = ip6_total;
+    }
+  } else if (ethertype == 0x0800u && payload_len >= 20u && (payload[0] >> 4) == 4u) {
+    size_t ip4_total = (size_t)get_be16(payload + 2u);
+    if (ip4_total >= 20u && ip4_total <= payload_len && (payload_len - ip4_total) <= 32u) {
+      payload_len = ip4_total;
+    }
+  }
+
+  if (payload_len > NW_AWDL_MAX_MTU) return -1;
+  size_t eth_total = 14u + payload_len;
+  if (eth_total > out_cap) return -1;
+
+  memcpy(out_eth + 0u, da, 6u);
+  memcpy(out_eth + 6u, sa, 6u);
+  put_be16(out_eth + 12u, ethertype);
+  if (payload_len > 0u) {
+    memcpy(out_eth + 14u, payload, payload_len);
+  }
+  *out_len = eth_total;
+  return 0;
+}
+
 int nw_awdl_data_decap(const uint8_t *dot11_frame, size_t dot11_len,
                        uint8_t *out_eth, size_t out_cap, size_t *out_len) {
   if (!dot11_frame || !out_eth || !out_len) return -1;
@@ -1596,46 +1901,16 @@ int nw_awdl_data_decap(const uint8_t *dot11_frame, size_t dot11_len,
   size_t hdr_len = NW_IEEE80211_HDR_LEN;
   if ((fc & NW_IEEE80211_STYPE_QOS_DATA) != 0u) {
     hdr_len += 2u;
+    if ((fc & NW_IEEE80211_FCTL_ORDER) != 0u) {
+      hdr_len += 4u; /* +HTC Control in RAW 802.11n/ac/ax frames */
+    }
   }
   if (dot11_len < hdr_len + NW_AWDL_LLC_LEN) return -1;
 
   /* Addr3 must match fixed AWDL BSSID 00:25:00:FF:94:73 */
   if (memcmp(dot11_frame + 16u, nw_awdl_default_bssid, 6u) != 0) return -1;
 
-  const uint8_t *llc = dot11_frame + hdr_len;
-  if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) return -1;
-
-  uint16_t ethertype = 0u;
-  const uint8_t *payload = NULL;
-  size_t payload_len = 0u;
-
-  if (llc[3] == NW_AWDL_OUI_0 && llc[4] == NW_AWDL_OUI_1 && llc[5] == NW_AWDL_OUI_2 &&
-      llc[6] == NW_AWDL_ACTION_TYPE && llc[7] == 0x00u) {
-    /* Apple AWDL LLC/SNAP + 8-byte AWDL data subheader */
-    if (dot11_len < hdr_len + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN) return -1;
-    const uint8_t *sub = llc + NW_AWDL_LLC_LEN;
-    ethertype = get_be16(sub + 6u);
-    payload = sub + NW_AWDL_DATA_SUBHDR_LEN;
-    payload_len = dot11_len - (hdr_len + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN);
-  } else if (llc[3] == 0x00u && llc[4] == 0x00u && llc[5] == 0x00u) {
-    /* Standard RFC 1042 LLC/SNAP unwrap (e.g. direct IPv6 0x86DD) */
-    ethertype = get_be16(llc + 6u);
-    payload = llc + NW_AWDL_LLC_LEN;
-    payload_len = dot11_len - (hdr_len + NW_AWDL_LLC_LEN);
-  } else {
-    return -1;
-  }
-
-  if (payload_len > NW_AWDL_MAX_MTU) return -1;
-  size_t eth_total = 14u + payload_len;
-  if (eth_total > out_cap) return -1;
-
-  memcpy(out_eth + 0u, dot11_frame + 4u, 6u);  /* DA = Addr1 */
-  memcpy(out_eth + 6u, dot11_frame + 10u, 6u); /* SA = Addr2 */
-  put_be16(out_eth + 12u, ethertype);
-  if (payload_len > 0u) {
-    memcpy(out_eth + 14u, payload, payload_len);
-  }
-  *out_len = eth_total;
-  return 0;
+  return nw_awdl_llc_payload_to_eth(dot11_frame + 4u, dot11_frame + 10u,
+                                    dot11_frame + hdr_len, dot11_len - hdr_len,
+                                    out_eth, out_cap, out_len);
 }

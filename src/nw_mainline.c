@@ -14,6 +14,11 @@ static spinlock_t boundary_lock;
 static struct nw_wifi_status status;
 static struct nw_bss_info *bsses;
 static unsigned bss_count, rx_drops;
+static struct nw_wifi_channel *channels_snap;
+static unsigned channel_snap_count;
+static char reg_alpha2[3] = "00";
+static u64 next_chan_refresh;
+static uint32_t last_chan_sig;
 /* When each held network was last heard, in ms of the clock that counts sleep: its age is taken from this at the read.
  * cfg80211 stamps a frame with jiffies, which stand still while the system sleeps. The lead of the sleep-counting clock
  * over jiffies is kept for the last few wakes, so a frame from before a sleep is as old as that sleep and more.
@@ -60,6 +65,9 @@ struct tx_slot {
 };
 static struct tx_slot *tx_ring;
 static unsigned tx_head, tx_tail, tx_count, tx_bytes, epoch;
+static unsigned tx_max_packets = NW_TX_RING_SLOTS, tx_max_bytes = NW_TX_MAX_BYTES;
+static unsigned tx_peak_packets, tx_peak_bytes;
+static u64 tx_enqueued, tx_dequeued, tx_refused_down, tx_refused_full, tx_batches, tx_batch_packets;
 static bool stopping;
 static bool teardown_active;
 static bool scan_ack_pending;
@@ -212,6 +220,77 @@ static void scan_snapshot(struct net_device *dev) {
   nw_wifi_stats.bss_seen = bss_count;
   lx_shared_spin_unlock(&boundary_lock); spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
 }
+static uint32_t map_channel_flags(u32 f) {
+  uint32_t out = 0;
+  if (f & IEEE80211_CHAN_DISABLED)    out |= NW_CHAN_DISABLED;
+  if (f & IEEE80211_CHAN_NO_IR)       out |= NW_CHAN_NO_IR;
+  if (f & IEEE80211_CHAN_RADAR)       out |= NW_CHAN_RADAR;
+  if (f & IEEE80211_CHAN_NO_HT40PLUS) out |= NW_CHAN_NO_HT40P;
+  if (f & IEEE80211_CHAN_NO_HT40MINUS)out |= NW_CHAN_NO_HT40M;
+  if (f & IEEE80211_CHAN_NO_80MHZ)    out |= NW_CHAN_NO_80MHZ;
+  if (f & IEEE80211_CHAN_NO_160MHZ)   out |= NW_CHAN_NO_160MHZ;
+  if (f & IEEE80211_CHAN_NO_20MHZ)    out |= NW_CHAN_NO_20MHZ;
+  if (f & IEEE80211_CHAN_INDOOR_ONLY) out |= NW_CHAN_INDOOR;
+  if (f & IEEE80211_CHAN_NO_HE)       out |= NW_CHAN_NO_HE;
+  return out;
+}
+static bool is_alpha2_char(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+static void channels_snapshot(struct net_device *dev) {
+  if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy || !channels_snap) return;
+  struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
+  char a0 = '0', a1 = '0';
+  rcu_read_lock();
+  const struct ieee80211_regdomain *rd = rcu_dereference(wiphy->regd);
+  if (rd && is_alpha2_char(rd->alpha2[0]) && is_alpha2_char(rd->alpha2[1])) {
+    a0 = rd->alpha2[0];
+    a1 = rd->alpha2[1];
+  }
+  rcu_read_unlock();
+
+  static const enum nl80211_band kBands[3] = { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ };
+  static const uint8_t kNwBands[3] = { NW_BAND_2GHZ, NW_BAND_5GHZ, NW_BAND_6GHZ };
+  unsigned total = 0, enabled = 0, n2g = 0, n5g = 0, ndfs = 0, n6g = 0;
+
+  lx_shared_spin_lock(&boundary_lock);
+  reg_alpha2[0] = a0; reg_alpha2[1] = a1; reg_alpha2[2] = '\0';
+  for (unsigned b = 0; b < 3; b++) {
+    struct ieee80211_supported_band *sb = wiphy->bands[kBands[b]];
+    if (!sb || !sb->channels) continue;
+    for (int i = 0; i < sb->n_channels && total < NW_WIFI_CHANNELS_MAX; i++) {
+      const struct ieee80211_channel *ch = &sb->channels[i];
+      struct nw_wifi_channel *dst = &channels_snap[total++];
+      dst->freq_mhz = ch->center_freq;
+      dst->flags = map_channel_flags(ch->flags);
+      dst->orig_flags = map_channel_flags(ch->orig_flags);
+      dst->band = kNwBands[b];
+      dst->hw_value = (uint8_t)ch->hw_value;
+      dst->max_power = (int8_t)ch->max_power;
+      dst->reserved = 0;
+      if (!(dst->flags & (NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ))) {
+        enabled++;
+        if (b == 0) n2g++;
+        else if (b == 1) {
+          n5g++;
+          if (dst->flags & NW_CHAN_RADAR) ndfs++;
+        } else n6g++;
+      }
+    }
+  }
+  channel_snap_count = total;
+  status.channels = enabled ? enabled : total;
+  uint32_t sig = ((uint32_t)(uint8_t)a0 << 24) | ((uint32_t)(uint8_t)a1 << 16) |
+                 ((enabled & 0xffu) << 8) | ((ndfs & 0xfu) ^ ((n6g & 0xfu) << 4));
+  bool changed = (sig != last_chan_sig);
+  if (changed) last_chan_sig = sig;
+  lx_shared_spin_unlock(&boundary_lock);
+
+  if (changed) {
+    lx_log(6, "wifi: regdom %c%c channels: hw=%u active=%u (2g=%u 5g=%u dfs=%u 6g=%u)",
+           a0, a1, total, enabled, n2g, n5g, ndfs, n6g);
+  }
+}
 static int packet_read(void *context, size_t offset, void *destination, size_t length) {
   struct sk_buff *packet = context;
   if (offset > packet->len || length > packet->len - offset) return -EINVAL;
@@ -244,7 +323,11 @@ static void ready(struct net_device *dev) {
   status.channels = ieee80211_get_num_supported_channels(dev->ieee80211_ptr->wiphy);
   (void)nw_vdev_table_init(&p2p_vdevs, dev->dev_addr, 0u);
   sync_p2p_coex_locked();
+  unsigned max_pkts = tx_max_packets, max_b = tx_max_bytes;
   lx_shared_spin_unlock(&boundary_lock);
+  if (dev->tx_queue_len < max_pkts) dev->tx_queue_len = max_pkts;
+  if (dev->tx_memory_limit < max_b) dev->tx_memory_limit = max_b;
+  channels_snapshot(dev);
   nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
   nw_wifi_stats.stage = 4;
 }
@@ -271,6 +354,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     if (dev) {
       scan_snapshot(dev);
       apply_country_from_scan(dev);
+      channels_snapshot(dev);
     }
     lx_shared_spin_lock(&boundary_lock);
     scan_waiting = false; active_scan_unscoped = false;
@@ -388,14 +472,20 @@ int nw_mainline_init(void) {
   sta_high_throughput_until_ms = 0;
   sta_bulk_throughput_until_ms = 0;
   tx_head = tx_tail = tx_count = tx_bytes = 0;
+  tx_peak_packets = tx_peak_bytes = 0;
+  tx_enqueued = tx_dequeued = tx_refused_down = tx_refused_full = tx_batches = tx_batch_packets = 0;
+  channel_snap_count = 0; last_chan_sig = 0; next_chan_refresh = 0;
+  reg_alpha2[0] = '0'; reg_alpha2[1] = '0'; reg_alpha2[2] = '\0';
   nw_awdl_rx_hook_unbind(NULL);
   nw_awdl_bridge_init();
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot and TX ring outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
+  channels_snap = kcalloc(NW_WIFI_CHANNELS_MAX, sizeof(*channels_snap), GFP_KERNEL);
+  if (!channels_snap) { kfree(bsses); bsses = NULL; return -ENOMEM; }
   tx_ring = kcalloc(NW_TX_RING_SLOTS, sizeof(*tx_ring), GFP_KERNEL);
-  if (!tx_ring) { kfree(bsses); bsses = NULL; return -ENOMEM; }
+  if (!tx_ring) { kfree(channels_snap); channels_snap = NULL; kfree(bsses); bsses = NULL; return -ENOMEM; }
   const struct nw_cfg80211_observer callbacks = {
     .ready = ready,
     .event = event,
@@ -503,6 +593,62 @@ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   lx_shared_spin_unlock(&boundary_lock); return result;
 }
 void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
+int nw_wifi_channels_get(struct nw_wifi_channel *out, int max_count, char *alpha2_out) {
+  lx_shared_spin_lock(&boundary_lock);
+  if (alpha2_out) {
+    alpha2_out[0] = reg_alpha2[0];
+    alpha2_out[1] = reg_alpha2[1];
+    alpha2_out[2] = '\0';
+  }
+  unsigned n = 0;
+  if (out && max_count > 0 && channels_snap) {
+    n = min_t(unsigned, channel_snap_count, (unsigned)max_count);
+    if (n) memcpy(out, channels_snap, n * sizeof(*out));
+  } else if (!out && max_count == 0) {
+    n = channel_snap_count;
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  return (int)n;
+}
+void nw_wifi_tx_queue_configure(unsigned max_packets, size_t max_bytes) {
+  if (max_packets < 16u) max_packets = 16u;
+  if (max_packets > NW_TX_RING_SLOTS) max_packets = NW_TX_RING_SLOTS;
+  if (max_bytes < 64u * 1024u) max_bytes = 64u * 1024u;
+  if (max_bytes > 8u * 1024u * 1024u) max_bytes = 8u * 1024u * 1024u;
+  lx_shared_spin_lock(&boundary_lock);
+  tx_max_packets = max_packets;
+  tx_max_bytes = (unsigned)max_bytes;
+  lx_shared_spin_unlock(&boundary_lock);
+  struct net_device *dev = nw_cfg80211_primary();
+  if (dev) {
+    if (dev->tx_queue_len < max_packets) dev->tx_queue_len = max_packets;
+    if (dev->tx_memory_limit < max_bytes) dev->tx_memory_limit = max_bytes;
+  }
+}
+void nw_wifi_tx_queue_stats_get(struct nw_tx_queue_stats *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  struct lx_netdev_tx_stats ns = {};
+  struct net_device *dev = nw_cfg80211_primary();
+  if (dev) lx_netdev_tx_stats_get(dev, &ns);
+  lx_shared_spin_lock(&boundary_lock);
+  out->queued_packets = tx_count;
+  out->queued_bytes = tx_bytes;
+  out->max_packets = tx_max_packets;
+  out->max_bytes = tx_max_bytes;
+  out->peak_packets = tx_peak_packets;
+  out->peak_bytes = tx_peak_bytes;
+  out->enqueued = tx_enqueued;
+  out->dequeued = tx_dequeued;
+  out->refused_down = tx_refused_down;
+  out->refused_full = tx_refused_full;
+  out->batches = tx_batches;
+  out->batch_packets = tx_batch_packets;
+  lx_shared_spin_unlock(&boundary_lock);
+  out->netdev_busy = ns.busy;
+  out->netdev_qfull = ns.queue_full;
+  out->netdev_peak_packets = ns.peak_packets;
+}
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
   lx_shared_spin_lock(&boundary_lock);
   if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;
@@ -529,8 +675,14 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
 }
 static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
   lx_shared_spin_lock(&boundary_lock);
-  if (stopping || status.state != NW_STA_UP || !tx_ring ||
-      tx_count >= NW_TX_RING_SLOTS || tx_bytes + slot->length > NW_TX_MAX_BYTES) {
+  if (stopping || status.state != NW_STA_UP || !tx_ring) {
+    tx_refused_down++;
+    lx_shared_spin_unlock(&boundary_lock);
+    if (wake_needed) *wake_needed = 0;
+    return -ENOBUFS;
+  }
+  if (tx_count >= tx_max_packets || tx_count >= NW_TX_RING_SLOTS || tx_bytes + slot->length > tx_max_bytes) {
+    tx_refused_full++;
     lx_shared_spin_unlock(&boundary_lock);
     if (wake_needed) *wake_needed = 0;
     return -ENOBUFS;
@@ -541,6 +693,9 @@ static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
   tx_tail = (tx_tail + 1u) & NW_TX_RING_MASK;
   tx_count++;
   tx_bytes += slot->length;
+  tx_enqueued++;
+  if (tx_count > tx_peak_packets) tx_peak_packets = tx_count;
+  if (tx_bytes > tx_peak_bytes) tx_peak_bytes = tx_bytes;
   sta_tx_frames++;
   if (wake_needed) *wake_needed = (tx_count == 1u) ? 1 : 0;
   lx_shared_spin_unlock(&boundary_lock);
@@ -630,6 +785,7 @@ static void apply_tx_csum(struct sk_buff *packet, u32 csum_flags) {
 }
 static void transmit(void) {
   u64 started = lx_now_ns();
+  unsigned sent_this_batch = 0;
   for (unsigned budget = 0; budget < 512; budget++) {
     struct tx_slot item = { 0 };
     bool have = false, allowed = false;
@@ -639,11 +795,13 @@ static void transmit(void) {
       tx_head = (tx_head + 1u) & NW_TX_RING_MASK;
       tx_count--;
       tx_bytes -= item.length;
+      tx_dequeued++;
+      sent_this_batch++;
       have = true;
       allowed = !stopping && status.state == NW_STA_UP && item.epoch == epoch;
     }
     lx_shared_spin_unlock(&boundary_lock);
-    if (!have) return;
+    if (!have) break;
     struct net_device *dev = nw_cfg80211_primary();
     if (allowed && dev && netif_running(dev)) {
       unsigned reserve = dev->needed_headroom + 64;
@@ -663,7 +821,13 @@ static void transmit(void) {
     }
     if (item.release) item.release(item.context);
     if (item.copy) lx_free(item.copy);
-    if (lx_now_ns() - started >= 4000000ULL) return;
+    if (lx_now_ns() - started >= 4000000ULL) break;
+  }
+  if (sent_this_batch) {
+    lx_shared_spin_lock(&boundary_lock);
+    tx_batches++;
+    tx_batch_packets += sent_this_batch;
+    lx_shared_spin_unlock(&boundary_lock);
   }
 }
 void nw_mainline_run(void) {
@@ -767,7 +931,14 @@ void nw_mainline_run(void) {
     }
     memzero_explicit(bytes, sizeof(bytes));
   }
-  memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll();
+  memzero_explicit(&pending, sizeof(pending));
+  u64 now_ch = lx_now_ms();
+  if (now_ch >= next_chan_refresh) {
+    next_chan_refresh = now_ch + 2000;
+    struct net_device *dev = nw_cfg80211_primary();
+    if (dev) channels_snapshot(dev);
+  }
+  nw_mainline_poll();
 }
 static int nw_mainline_tx_pending(void) {
   lx_shared_spin_lock(&boundary_lock);
@@ -795,9 +966,11 @@ void nw_mainline_shutdown(void) {
   while (nw_mainline_tx_pending()) transmit();
   lx_shared_spin_lock(&boundary_lock);
   struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0;
+  struct nw_wifi_channel *csnap = channels_snap; channels_snap = NULL; channel_snap_count = 0;
   struct tx_slot *ring = tx_ring; tx_ring = NULL; tx_head = tx_tail = tx_count = tx_bytes = 0;
   lx_shared_spin_unlock(&boundary_lock);
   kfree(snapshot);
+  kfree(csnap);
   kfree(ring);
 }
 unsigned nw_mainline_next_wait_ms(unsigned maximum) {

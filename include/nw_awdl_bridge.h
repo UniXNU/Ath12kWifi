@@ -26,6 +26,21 @@ void nw_awdl_bridge_shutdown(void);
  *   mode 2: mode 1 + MD/MO unassociated AWDL Data frames (peer_count > 0) */
 typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int mode);
 void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
+
+/* Optional hardware datapath callbacks registered by ath12k/mac.c (NULL when not linked with ath12k). */
+struct nw_awdl_hw_dp_ops {
+  int (*sync_vdev)(void *hw_ctx, const uint8_t self_mac[6], uint32_t freq_mhz, uint8_t bw_mhz);
+  int (*ensure_peer)(void *hw_ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss);
+  int (*reset_peer)(void *hw_ctx, const uint8_t peer_mac[6]);
+  int (*setup_rx_ba)(void *hw_ctx, const uint8_t peer_mac[6], uint8_t tid, uint16_t win_sz, uint16_t ssn);
+  int (*tx_data)(void *hw_ctx, const uint8_t *dot11_qos_frame, size_t frame_len, uint8_t tid, int raw_encap);
+  int (*tx_mgmt)(void *hw_ctx, const uint8_t *dot11_mgmt_frame, size_t frame_len, int no_ack);
+  void (*teardown)(void *hw_ctx);
+};
+void nw_awdl_bridge_register_hw_dp(const struct nw_awdl_hw_dp_ops *ops, void *hw_ctx);
+int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz);
+void nw_awdl_hw_dp_tx_compl_hook(int acked, uint8_t pkt_type, uint8_t mcs, uint8_t sgi);
+void nw_awdl_hw_dp_peer_kickout_hook(const uint8_t peer_mac[6]);
 void nw_awdl_bridge_notify_country(const char cc[2]);
 
 /* Lock-free fast-path predicates called by patched ath12k TX/RX/ROC paths. */
@@ -96,6 +111,8 @@ struct nw_awdl_ua_stats {
   uint32_t txl_max_us;                      /* largest since the last diag line */
 };
 int nw_awdl_bridge_ua_stats_get(struct nw_awdl_ua_stats *out);
+void nw_awdl_set_offchan_tx_params(uint32_t dw0, uint32_t dw1);
+int nw_awdl_get_offchan_tx_params(uint32_t *dw0, uint32_t *dw1);
 
 #ifdef __cplusplus
 }

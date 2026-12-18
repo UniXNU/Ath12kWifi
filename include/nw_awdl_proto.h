@@ -48,6 +48,9 @@ extern "C" {
 #define NW_AWDL_OMIT_VERSION         0x20u
 #define NW_AWDL_OMIT_SERVICE_TLVS    0x40u
 #define NW_AWDL_OMIT_HT_CAPS         0x80u
+#define NW_AWDL_OMIT_VHT_CAPS        0x0100u
+#define NW_AWDL_OMIT_OPCLASS_80      0x0200u
+#define NW_AWDL_OPCLASS_5G_80MHZ     128u
 #define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
 #define NW_AWDL_ESCALATION_HOLD_MS       1200u    /* Hold 5 GHz data slots after SYN/TLS/QUIC/burst */
 #define NW_AWDL_ESCALATION_BURST_WIN_MS  250u     /* Small-frame TX burst window */
@@ -110,6 +113,7 @@ extern "C" {
 #define NW_IEEE80211_FC_DATA             0x0008u
 #define NW_IEEE80211_FCTL_FTYPE_DATA     0x0008u
 #define NW_IEEE80211_STYPE_QOS_DATA      0x0080u
+#define NW_IEEE80211_FCTL_ORDER          0x8000u
 #define NW_AWDL_LLC_LEN                  8u       /* AA AA 03 + OUI(3) + PID(2) */
 #define NW_AWDL_DATA_SUBHDR_LEN          8u       /* type(2) + seq(2) + pad(2) + ethertype(2) */
 #define NW_AWDL_MAX_MTU                  1500u
@@ -120,6 +124,7 @@ extern "C" {
 uint8_t nw_awdl_freq_to_chan(uint32_t freq_mhz);
 uint32_t nw_awdl_chan_to_freq(uint8_t chan);
 uint8_t nw_awdl_freq_to_opclass(uint32_t freq_mhz);
+uint8_t nw_awdl_freq_to_opclass_bw(uint32_t freq_mhz, uint8_t bw_mhz);
 
 /* Derive RFC 4291 EUI-64 link-local IPv6 address (fe80::...) from 6-byte MAC. */
 void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]);
@@ -167,6 +172,12 @@ struct nw_awdl_peer {
   bool has_service_params;
   struct nw_awdl_election_state election;
   uint64_t escalate_until_ms;
+  bool has_ht_caps;
+  bool has_vht_caps;
+  uint8_t max_nss;
+  uint8_t chan_width_mhz;
+  uint8_t ht_caps[20];
+  uint8_t vht_caps[14];
 };
 
 struct nw_awdl_proto_stats {
@@ -225,6 +236,11 @@ struct nw_awdl_proto {
   uint8_t presence_mode;
   bool omit_arpa;        /* diagnostic: leave the ARPA TLV out of MIFs */
   uint16_t omit_mask;    /* diagnostic: NW_AWDL_OMIT_* TLVs left out of PSF/MIF */
+  bool vht80_enabled;          /* true 时在 PSF/MIF 通告 Opclass 128 + 2SS HT + VHT80 TLV 0x11 */
+  bool suppress_ch6_in_xfer;   /* true 时在活跃单播锁频窗口内抑制 3/4 的 slot 8 ch6 切换 */
+  bool hwdp_5g_lock;           /* bridge 置位：HWDP vdev 物理锁驻 5 GHz，空闲态也如实通告全 16 槽主社交信道（2026-12-10 5.07b） */
+  uint32_t xfer_lock_freq_mhz;
+  uint64_t xfer_lock_until_ms;
 
   /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
   uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];
@@ -265,6 +281,7 @@ struct nw_awdl_proto {
 /* ---- Lifecycle & Configuration ---- */
 int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], uint64_t now_ms);
 void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms);
+void nw_awdl_proto_set_vht80(struct nw_awdl_proto *proto, bool enable, bool suppress_ch6);
 void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]);
 int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count);
 int nw_awdl_proto_set_service_tlvs(struct nw_awdl_proto *proto, const uint8_t *tlvs, size_t len);
@@ -284,6 +301,8 @@ uint64_t nw_awdl_proto_aw_index(const struct nw_awdl_proto *proto, uint64_t now_
 uint8_t nw_awdl_proto_slot_at(const struct nw_awdl_proto *proto, uint64_t now_us);
 uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms);
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms);
+/* 计算从当前 64 TU 槽起连续同频（最多 max_slots 个槽）可合并的驻留毫秒数（[20, 540] ms）。 */
+uint32_t nw_awdl_proto_multi_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms, uint8_t max_slots);
 /* Microseconds into the current 64 TU slot at host time now_us (0..65535). */
 uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us);
 /* Unclamped milliseconds remaining in the current 64 TU slot at host time now_us (0..66). */
@@ -291,8 +310,10 @@ uint32_t nw_awdl_proto_slot_remaining_ms(const struct nw_awdl_proto *proto, uint
 /* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown or off. */
 uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us);
 /* True when a frame to da can be sent on freq_mhz at now_us: multicast, unknown peer, or peers without
- * any shared slot in our schedule are always ready; otherwise requires peer->chanseq to stay on freq_mhz
- * for at least 6 ms from now_us so unicast TX does not fire across a peer channel-hop boundary. */
+ * any shared slot in our schedule are always ready; otherwise checks peer->chanseq at now_us and
+ * (when strict_next_8ms is true) 8 ms later so bulk unicast TX does not cross a peer channel-hop boundary. */
+bool nw_awdl_proto_peer_ready_on_chan_ex(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                         uint32_t freq_mhz, uint64_t now_us, bool strict_next_8ms);
 bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
                                       uint32_t freq_mhz, uint64_t now_us);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
@@ -305,6 +326,8 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
 bool nw_awdl_proto_note_rx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms);
 
 /* ---- RX Processing, Peer Expiry, & PSF/MIF Synthesis ---- */
+/* 刷新已知邻居的最近活跃时间戳，避免高频单播数据期间误判过期。 */
+void nw_awdl_proto_touch_peer(struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_ms);
 int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx_meta *meta,
                             const uint8_t *frame, size_t len, uint64_t now_ms);
 uint32_t nw_awdl_proto_expire_peers(struct nw_awdl_proto *proto, uint64_t now_ms);
@@ -316,8 +339,14 @@ int nw_awdl_proto_build_mif(struct nw_awdl_proto *proto, uint64_t now_us,
                             uint8_t *out_frame, size_t out_cap, size_t *out_len);
 
 /* ---- AWDL Raw 802.11 Data Encap & RFC 1042 LLC/SNAP Unwrap ---- */
+/* 将 LLC/SNAP(+AWDL 子头) 解封装为以太网帧，并按 IPv6/IPv4 长度精确剥除尾部硬件 FCS/填充。 */
+int nw_awdl_llc_payload_to_eth(const uint8_t da[6], const uint8_t sa[6],
+                               const uint8_t *llc, size_t llc_len,
+                               uint8_t *out_eth, size_t out_cap, size_t *out_len);
 int nw_awdl_data_encap(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
                        uint8_t *out_dot11, size_t out_cap, size_t *out_len);
+int nw_awdl_data_encap_qos(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
+                           uint8_t tid, uint8_t *out_dot11, size_t out_cap, size_t *out_len);
 int nw_awdl_data_decap(const uint8_t *dot11_frame, size_t dot11_len,
                        uint8_t *out_eth, size_t out_cap, size_t *out_len);
 
