@@ -193,7 +193,7 @@
 +							}
  						}
  					} else {
- 						u8 *reasm = kmalloc(2304, GFP_ATOMIC);
+ 						u8 *reasm = kmalloc(4096, GFP_ATOMIC);
 @@ -2588,10 +2603,39 @@
  											     ktime_get_ns() / 1000ULL);
  								else if (nw_awdl_is_data_frame(reasm, rlen))

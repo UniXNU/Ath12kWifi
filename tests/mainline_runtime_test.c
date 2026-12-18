@@ -638,21 +638,14 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(stops == stops_before + 1u);
   assert(interfaces == 0 && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 
-  /* Wi-Fi ON (nw_wifi_power(1)) reopens primary; until the STA associates again AWDL holds every ROC (and so
-   * does not re-create p2p_wdev), leaving the scan engine to the STA's reconnect scans. */
+  /* Wi-Fi ON (nw_wifi_power(1)) reopens primary; when unassociated & idle (no active STA scan/join),
+   * AWDL automatically enables solo awdl-only mode (monitor vdev on ch 149 + ROC) so peer-to-peer
+   * AirDrop works out-of-the-box without an AP. Any STA scan immediately preempts ROC & removes mon_vdev. */
+  awdl_mon_vdev_mode_n = 0;
   unsigned starts_before = starts;
   nw_wifi_power(1);
   nw_mainline_run();
   assert(starts == starts_before + 1u && interfaces == 1);
-  nw_mainline_run();
-  nw_mainline_run();
-  assert(interfaces == 1 && p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && warn_count == 0);
-
-  /* AWDL-only mode (rxcfg bit 15): en0 is still not associated, yet AWDL hops again and keeps a monitor vdev up
-   * on channel 149 (there is no channel context). The setting outlives an awdl0 sleep (a new runtime) and goes
-   * away when Wi-Fi is switched off, which brings back the hold. */
-  awdl_mon_vdev_mode_n = 0;
-  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_AWDL_ONLY) == NW_AWDL_RXCFG_AWDL_ONLY);
   nw_mainline_run();
   nw_mainline_run();
   nw_mainline_run();
@@ -663,6 +656,22 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
       if (awdl_mon_vdev_modes[k] == (int)(NW_AWDL_MON_VDEV_SOLO | NW_AWDL_ONLY_MON_FREQ_MHZ)) solo = true;
     assert(solo);
   }
+  /* STA scan preemption immediately releases ROC and deletes solo monitor vdev so STA never hits EBUSY. */
+  awdl_mon_vdev_mode_n = 0;
+  nw_awdl_bridge_preempt_roc(NW_ROC_END_PREEMPT_SCAN);
+  assert(p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && awdl_rx_filter_state == 0 && warn_count == 0);
+  assert(awdl_mon_vdev_mode_n >= 1u && awdl_mon_vdev_modes[awdl_mon_vdev_mode_n - 1u] == 16);
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE && !hw_roc_running);
+  ticks += 1600u;
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(interfaces == 2 && p2p_roc.state != NW_ROC_IDLE && warn_count == 0);
+
+  /* Explicit rxcfg bit 15 still outlives awdl0 sleep and clears on radio power-off. */
+  awdl_mon_vdev_mode_n = 0;
+  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_AWDL_ONLY) == NW_AWDL_RXCFG_AWDL_ONLY);
+  nw_mainline_run();
   assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
   nw_mainline_run();
   assert(nw_awdl_diag_rxcfg(0, 0) == (NW_AWDL_RXCFG_AWDL_ONLY | NW_AWDL_RXCFG_STICKY));
@@ -679,7 +688,7 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_mainline_run();
   nw_mainline_run();
   nw_mainline_run();
-  assert(interfaces == 1 && p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && warn_count == 0);
+  assert(interfaces == 2 && p2p_roc.state != NW_ROC_IDLE && warn_count == 0);
   awdl_mon_vdev_mode_n = 0;
 
   /* Clean AWDL disable + control detach leaves zero leaks and balanced start/stop. */
@@ -1934,6 +1943,166 @@ static void wifi_perf_cd88aw_regression(struct net_device *dev) {
   nw_mainline_run();
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
 }
+static struct {
+  unsigned sync_calls, ensure_calls, reset_calls, setup_rx_ba_calls, tx_data_calls, tx_mgmt_calls, teardown_calls;
+  uint32_t last_freq;
+  uint8_t last_bw;
+  uint8_t last_addba_req[33];
+  size_t last_addba_req_len;
+  uint8_t last_addba_resp[33];
+  size_t last_addba_resp_len;
+} hwdp_mock;
+
+static int hwdp_mock_sync_vdev(void *ctx, const uint8_t self_mac[6], uint32_t freq_mhz, uint8_t bw_mhz) {
+  (void)ctx; (void)self_mac;
+  hwdp_mock.sync_calls++;
+  hwdp_mock.last_freq = freq_mhz;
+  hwdp_mock.last_bw = bw_mhz;
+  return 0;
+}
+static int hwdp_mock_ensure_peer(void *ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss) {
+  (void)ctx; (void)peer_mac; (void)is_vht80; (void)max_nss;
+  hwdp_mock.ensure_calls++;
+  return 0;
+}
+static int hwdp_mock_reset_peer(void *ctx, const uint8_t peer_mac[6]) {
+  (void)ctx; (void)peer_mac;
+  hwdp_mock.reset_calls++;
+  return 0;
+}
+static int hwdp_mock_setup_rx_ba(void *ctx, const uint8_t peer_mac[6], uint8_t tid, uint16_t win_sz, uint16_t ssn) {
+  (void)ctx; (void)peer_mac; (void)tid; (void)win_sz; (void)ssn;
+  hwdp_mock.setup_rx_ba_calls++;
+  return 0;
+}
+static int hwdp_mock_tx_data(void *ctx, const uint8_t *frame, size_t len, uint8_t tid, int raw_encap) {
+  (void)ctx; (void)frame; (void)len; (void)tid; (void)raw_encap;
+  hwdp_mock.tx_data_calls++;
+  return 0;
+}
+static int hwdp_mock_tx_mgmt(void *ctx, const uint8_t *frame, size_t len, int no_ack) {
+  (void)ctx; (void)no_ack;
+  hwdp_mock.tx_mgmt_calls++;
+  if (len == 33u && frame[0] == 0xd0u && frame[24] == 3u) {
+    if (frame[25] == 0u) {
+      memcpy(hwdp_mock.last_addba_req, frame, 33u);
+      hwdp_mock.last_addba_req_len = 33u;
+    } else if (frame[25] == 1u) {
+      memcpy(hwdp_mock.last_addba_resp, frame, 33u);
+      hwdp_mock.last_addba_resp_len = 33u;
+    }
+  }
+  return 0;
+}
+static void hwdp_mock_teardown(void *ctx) {
+  (void)ctx;
+  hwdp_mock.teardown_calls++;
+}
+
+static void awdl_hwdp_ba_session_regression(void) {
+  static const struct nw_awdl_hw_dp_ops mock_ops = {
+    .sync_vdev = hwdp_mock_sync_vdev,
+    .ensure_peer = hwdp_mock_ensure_peer,
+    .reset_peer = hwdp_mock_reset_peer,
+    .setup_rx_ba = hwdp_mock_setup_rx_ba,
+    .tx_data = hwdp_mock_tx_data,
+    .tx_mgmt = hwdp_mock_tx_mgmt,
+    .teardown = hwdp_mock_teardown,
+  };
+  memset(&hwdp_mock, 0, sizeof(hwdp_mock));
+  nw_awdl_bridge_register_hw_dp(&mock_ops, &hwdp_mock);
+  nw_awdl_set_dp_mode(1u);
+  assert(nw_awdl_get_dp_mode() == 1u);
+
+  const uint8_t self_mac[6] = {0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u};
+  const uint8_t peer_mac[6] = {0x02u, 0x66u, 0x77u, 0x88u, 0x99u, 0xaau};
+  const uint8_t awdl_bssid[6] = {0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u};
+
+  assert(!nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac));
+  nw_mainline_run();
+  struct nw_awdl_dp_stats st;
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 1u && hwdp_mock.sync_calls >= 1u && hwdp_mock.last_bw == 80u);
+
+  /* 1. Unicast TX queues peer ensure + ADDBA Req (with non-zero dialog token). */
+  uint8_t tcp_syn[14u + 40u + 20u];
+  memset(tcp_syn, 0, sizeof(tcp_syn));
+  memcpy(tcp_syn, peer_mac, 6u);
+  memcpy(tcp_syn + 6u, self_mac, 6u);
+  tcp_syn[12] = 0x86u; tcp_syn[13] = 0xddu;
+  tcp_syn[14] = 0x60u; tcp_syn[19] = 20u; tcp_syn[20] = 6u; /* IPv6 TCP */
+  tcp_syn[14u + 40u + 2u] = (8770u >> 8) & 0xffu;
+  tcp_syn[14u + 40u + 3u] = 8770u & 0xffu;
+  tcp_syn[14u + 40u + 13u] = 0x02u; /* SYN */
+  assert(!nw_wifi_awdl_tx(tcp_syn, sizeof(tcp_syn)));
+  nw_mainline_run();
+  assert(hwdp_mock.tx_data_calls == 1u && hwdp_mock.last_addba_req_len == 33u);
+  uint8_t req_tok = hwdp_mock.last_addba_req[26];
+  assert(req_tok != 0u);
+
+  /* 2. ADDBA Resp uses IEEE 802.11 BAP at bytes 29..30 (Status Code at 27..28). */
+  uint8_t addba_resp[33];
+  memset(addba_resp, 0, sizeof(addba_resp));
+  addba_resp[0] = 0xd0u;
+  memcpy(addba_resp + 4u, self_mac, 6u);
+  memcpy(addba_resp + 10u, peer_mac, 6u);
+  memcpy(addba_resp + 16u, awdl_bssid, 6u);
+  addba_resp[24] = 3u; /* BACK */
+  addba_resp[25] = 1u; /* ADDBA Resp */
+  addba_resp[26] = req_tok;
+  addba_resp[27] = 0u; addba_resp[28] = 0u; /* Status = SUCCESS */
+  uint16_t bap_ok = (uint16_t)((64u << 6) | (0u << 2) | (1u << 1));
+  addba_resp[29] = (uint8_t)(bap_ok & 0xffu);
+  addba_resp[30] = (uint8_t)(bap_ok >> 8);
+  assert(nw_awdl_ba_rx_hook(addba_resp, sizeof(addba_resp), 5745u) == 1);
+  nw_mainline_run();
+  nw_awdl_get_dp_stats(&st);
+  assert(st.ba_resp_rx >= 1u);
+
+  /* 3. Inbound ADDBA Req triggers setup_rx_ba + ADDBA Resp(status=0); duplicate within 1s skips setup_rx_ba. */
+  uint8_t addba_req[33];
+  memset(addba_req, 0, sizeof(addba_req));
+  addba_req[0] = 0xd0u;
+  memcpy(addba_req + 4u, self_mac, 6u);
+  memcpy(addba_req + 10u, peer_mac, 6u);
+  memcpy(addba_req + 16u, awdl_bssid, 6u);
+  addba_req[24] = 3u;
+  addba_req[25] = 0u; /* ADDBA Req */
+  addba_req[26] = 0x17u;
+  addba_req[27] = (uint8_t)(bap_ok & 0xffu);
+  addba_req[28] = (uint8_t)(bap_ok >> 8);
+  addba_req[31] = 0x20u; addba_req[32] = 0x00u; /* SSN = 2 */
+  assert(nw_awdl_ba_rx_hook(addba_req, sizeof(addba_req), 5745u) == 1);
+  nw_mainline_run();
+  assert(hwdp_mock.setup_rx_ba_calls == 1u && hwdp_mock.last_addba_resp_len == 33u);
+  assert(hwdp_mock.last_addba_resp[26] == 0x17u &&
+         hwdp_mock.last_addba_resp[27] == 0u && hwdp_mock.last_addba_resp[28] == 0u);
+  assert(nw_awdl_ba_rx_hook(addba_req, sizeof(addba_req), 5745u) == 1);
+  nw_mainline_run();
+  assert(hwdp_mock.setup_rx_ba_calls == 1u); /* deduplicated */
+
+  /* 4. Peer kickout resets peer cleanly on next step. */
+  nw_awdl_hw_dp_peer_kickout_hook(peer_mac);
+  nw_mainline_run();
+  assert(hwdp_mock.reset_calls == 1u);
+
+  /* 5. Verify nw_wifi_channels_get and nw_wifi_tx_queue_stats_get APIs. */
+  struct nw_wifi_channel chs[16];
+  char alpha2[3] = {0};
+  int nch = nw_wifi_channels_get(chs, 16, alpha2);
+  assert(nch == 4 && alpha2[0] != '\0');
+  nw_wifi_tx_queue_configure(512u, 1024u * 1024u);
+  struct nw_tx_queue_stats tqs;
+  nw_wifi_tx_queue_stats_get(&tqs);
+  assert(tqs.max_packets == 512u && tqs.max_bytes == 1024u * 1024u);
+
+  /* Clean teardown. */
+  assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
+  nw_mainline_run();
+  assert(hwdp_mock.teardown_calls >= 1u);
+  nw_awdl_bridge_register_hw_dp(NULL, NULL);
+}
+
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -1998,6 +2167,7 @@ int main(void) {
   awdl_cd88at_roc_slot_bound_and_sta_coex_regression(dev);
   awdl_cd88av_reo_restore_and_stream_coex_regression(dev);
   wifi_perf_cd88aw_regression(dev);
+  awdl_hwdp_ba_session_regression();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

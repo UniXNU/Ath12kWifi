@@ -108,7 +108,42 @@ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 qu
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));
 int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, void (*release)(void *),
                          uint32_t csum_flags, int *wake_needed);
+struct nw_tx_queue_stats {
+  uint32_t queued_packets, queued_bytes;
+  uint32_t max_packets, max_bytes;
+  uint32_t peak_packets, peak_bytes;
+  uint64_t enqueued, dequeued;
+  uint64_t refused_down, refused_full;
+  uint64_t batches, batch_packets;
+  uint64_t netdev_busy, netdev_qfull, netdev_peak_packets;
+};
+void nw_wifi_tx_queue_configure(unsigned max_packets, size_t max_bytes);
+void nw_wifi_tx_queue_stats_get(struct nw_tx_queue_stats *out);
 void nw_wifi_status_get(struct nw_wifi_status *st);
+#define NW_WIFI_CHANNELS_MAX 160
+enum { NW_BAND_2GHZ = 0, NW_BAND_5GHZ = 1, NW_BAND_6GHZ = 2 };
+enum {
+  NW_CHAN_DISABLED  = 1u << 0,
+  NW_CHAN_NO_IR     = 1u << 1,
+  NW_CHAN_RADAR     = 1u << 2,
+  NW_CHAN_NO_HT40P  = 1u << 3,
+  NW_CHAN_NO_HT40M  = 1u << 4,
+  NW_CHAN_NO_80MHZ  = 1u << 5,
+  NW_CHAN_NO_160MHZ = 1u << 6,
+  NW_CHAN_NO_20MHZ  = 1u << 7,
+  NW_CHAN_INDOOR    = 1u << 8,
+  NW_CHAN_NO_HE     = 1u << 9,
+};
+struct nw_wifi_channel {
+  uint32_t freq_mhz;
+  uint32_t flags;
+  uint32_t orig_flags;
+  uint8_t band;
+  uint8_t hw_value;
+  int8_t max_power;
+  uint8_t reserved;
+};
+int nw_wifi_channels_get(struct nw_wifi_channel *out, int max_count, char *alpha2_out);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */
 size_t nw_wifi_diag_summary(char *text, size_t size); /* lock-protected cached regd/channel/5G BSS snapshot; safe from any thread */
@@ -187,6 +222,29 @@ void nw_wifi_awdl_sleep_quiesce(void);
 int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
                            const uint8_t *action_body, size_t len);
 int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
+void nw_awdl_set_offchan_tx_params(uint32_t dw0, uint32_t dw1);
+int nw_awdl_get_offchan_tx_params(uint32_t *dw0, uint32_t *dw1);
+struct nw_awdl_dp_stats {
+  uint32_t dp_mode;
+  uint32_t vdev_active;
+  uint32_t vdev_freq_mhz;
+  uint32_t vdev_bw_mhz;
+  uint32_t peers;
+  uint64_t tcl_tx_ok;
+  uint64_t tcl_tx_err;
+  uint64_t tcl_compl_ok;
+  uint64_t tcl_compl_fail;
+  uint32_t last_pkt_type;
+  uint32_t last_mcs;
+  uint32_t last_sgi;
+  uint32_t ba_req_rx;
+  uint32_t ba_resp_tx;
+  uint32_t ba_req_tx;
+  uint32_t ba_resp_rx;
+};
+void nw_awdl_set_dp_mode(uint32_t mode);
+uint32_t nw_awdl_get_dp_mode(void);
+void nw_awdl_get_dp_stats(struct nw_awdl_dp_stats *out);
 #ifdef __cplusplus
 }
 #endif

@@ -1,10 +1,12 @@
 --- a/wmi.c
 +++ b/wmi.c
-@@ -730,10 +730,25 @@
+@@ -728,10 +728,30 @@
  	u32 buf_len, buf_len_aligned;
  	u32 vdev_id = arvif->vdev_id;
  	bool link_agnostic = false;
 +	bool offchan_data = false;
++	bool use_txp = false;
++	u32 txp_dw0 = 0, txp_dw1 = 0;
  	struct sk_buff *skb;
  	int ret, len;
  	void *ptr;
@@ -15,18 +17,30 @@
 +	if (vif->type == NL80211_IFTYPE_P2P_DEVICE && ieee80211_is_data(hdr->frame_control) &&
 +	    !is_multicast_ether_addr(hdr->addr1)) {
 +		extern void nw_awdl_mon_dbg(u32 idx, u32 val);
++		extern int nw_awdl_get_offchan_tx_params(u32 *dw0, u32 *dw1);
 +		u32 svc = (test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ab->wmi_ab.svc_map) ? 1u : 0u) |
 +			  (test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ab->wmi_ab.svc_map) ? 2u : 0u);
 +
 +		nw_awdl_mon_dbg(31, 0x100u | svc);
 +		offchan_data = svc != 0;
 +		nw_awdl_mon_dbg(offchan_data ? 38 : 39, 1);
++		if (offchan_data && nw_awdl_get_offchan_tx_params(&txp_dw0, &txp_dw1))
++			use_txp = true;
 +	}
 +
  	buf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);
  
  	buf_len_aligned = roundup(buf_len, sizeof(u32));
-@@ -758,7 +773,8 @@
+@@ -749,6 +769,8 @@
+ 					   mgmt->frame_control);
+ 			link_agnostic = true;
+ 		}
++	} else if (use_txp) {
++		len += sizeof(struct ath12k_wmi_mgmt_send_tx_params);
+ 	}
+ 
+ 	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, len);
+@@ -756,7 +778,8 @@
  		return -ENOMEM;
  
  	cmd = (struct wmi_mgmt_send_cmd *)skb->data;
@@ -36,7 +50,34 @@
  						 sizeof(*cmd));
  	cmd->vdev_id = cpu_to_le32(vdev_id);
  	cmd->desc_id = cpu_to_le32(buf_id);
-@@ -796,10 +812,12 @@
+@@ -765,15 +788,24 @@
+ 	cmd->paddr_hi = cpu_to_le32(upper_32_bits(ATH12K_SKB_CB(frame)->paddr));
+ 	cmd->frame_len = cpu_to_le32(frame->len);
+ 	cmd->buf_len = cpu_to_le32(buf_len);
+-	cmd->tx_params_valid = 0;
++	cmd->tx_params_valid = (!link_agnostic && use_txp) ? cpu_to_le32(1) : 0;
+ 
+ 	frame_tlv = (struct wmi_tlv *)(skb->data + sizeof(*cmd));
+ 	frame_tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_BYTE, buf_len_aligned);
+ 
+ 	memcpy(frame_tlv->value, frame->data, buf_len);
+ 
+-	if (!link_agnostic)
++	if (!link_agnostic) {
++		if (use_txp) {
++			struct ath12k_wmi_mgmt_send_tx_params *txp =
++				(struct ath12k_wmi_mgmt_send_tx_params *)(skb->data + sizeof(*cmd) +
++									  sizeof(*frame_tlv) + buf_len_aligned);
++			txp->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_TX_SEND_PARAMS, sizeof(*txp));
++			txp->tx_param_dword0 = cpu_to_le32(txp_dw0);
++			txp->tx_param_dword1 = cpu_to_le32(txp_dw1);
++		}
+ 		goto send;
++	}
+ 
+ 	ptr = skb->data + sizeof(*cmd) + sizeof(*frame_tlv) + buf_len_aligned;
+ 
+@@ -794,10 +826,12 @@
  	ml_params->hw_link_id = cpu_to_le32(WMI_MGMT_LINK_AGNOSTIC_ID);
  
  send:
@@ -51,7 +92,7 @@
  		dev_kfree_skb(skb);
  	}
  
-@@ -7856,6 +7874,9 @@
+@@ -7778,6 +7812,9 @@
  	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
  				  ath12k_wmi_tlv_services_parser,
  				  NULL);

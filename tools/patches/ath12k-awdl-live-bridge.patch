@@ -544,13 +544,13 @@
 +										     freq, rssi);
 +						}
 +					} else {
-+						u8 *reasm = kmalloc(2304, GFP_ATOMIC);
++						u8 *reasm = kmalloc(4096, GFP_ATOMIC);
 +						if (reasm) {
 +							u32 rlen = 0;
 +							bool rok = true;
 +							for (cur = head; cur; cur = cur->next) {
 +								if (cur->len <= hdr_off ||
-+								    rlen + (cur->len - hdr_off) > 2304) {
++								    rlen + (cur->len - hdr_off) > 4096) {
 +									rok = false;
 +									break;
 +								}

@@ -17,9 +17,11 @@ out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 
 compiler = shutil.which("clang") or "cc"
-for target in ("wmi.c", "dp_rx.c", "dp_peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"):
+resource = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip() + "/include"
+for target in ("wmi.c", "dp.c", "dp_tx.c", "dp_rx.c", "dp_peer.c", "peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_tx.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"):
     chk = [
-        compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
+        compiler, "-fsyntax-only", "-ffreestanding", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
+        "-nostdinc", "-isystem", str(root / "shim/libc"), "-isystem", resource,
         "-include", "lx_pci.h",
         "-I", str(root / "shim/include"),
         "-I", str(root / "include"),
@@ -159,9 +161,11 @@ if ("arg->scan_f_promisc_mode = !(roc_cfg & 1);" not in mac_src or
         "if (roc_cfg & 2)\n\t\t\t\targ->scan_f_passive = 0;" not in mac_src):
     raise SystemExit("FAIL: mac.c AWDL ROC does not honour the rxcfg ROC scan variants")
 if ("if (awdl_roc) {" not in mac_src or
-        "ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ" not in mac_src or
-        "ar->scan.is_roc ? msecs_to_jiffies(150) : 1 * HZ" not in mac_src):
+        mac_src.count("ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ") < 2):
     raise SystemExit("FAIL: mac.c missing non-blocking AWDL ROC and bounded ROC scan timeouts")
+if ("nw_awdl_bridge_register_hw_dp(&ath12k_awdl_hw_dp_ops," not in mac_src or
+        "ath12k_awdl_dp_sync_vdev(" not in mac_src):
+    raise SystemExit("FAIL: mac.c missing WCN7850 AWDL hardware datapath registration")
 dp_peer_src = (root / "out/ath12k-src/dp_peer.c").read_text()
 if ("if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)" in dp_peer_src or
         "if (peer_id >= ATH12K_DP_PEER_ID_INVALID)" not in dp_peer_src):
@@ -198,6 +202,10 @@ if "if (!ar->monitor_started && nw_awdl_bridge_is_active() && orig_budget > 0)" 
     raise SystemExit("FAIL: wifi7/dp_mon.c must NOT drain rxdma_err_dst_ring outside PPDU_DONE (cd88aw safety)")
 if "(*budget > 0) ? *budget : orig_budget," not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing bounded PPDU_DONE mon_dest_process quota (cd88aw)")
+if "ATH12K_MON_RX_DOT11_OFFSET" in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c must NOT subtract ATH12K_MON_RX_DOT11_OFFSET (truncates WCN7850 monitor frames)")
+if "u32 cur_off = (cur == head) ? hdr_off : ab->hal.hal_desc_sz;" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing multi-skb continuation descriptor offset fix")
 print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88aw invariants check")
 
 (out / "report.json").write_text(json.dumps({
@@ -205,7 +213,7 @@ print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon
     "hardware_verified": False,
     "sanitizers": ["address", "undefined"],
     "freestanding_checked": True,
-    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "dp_peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"],
+    "patched_ath12k_checked": ["wmi.c", "dp.c", "dp_tx.c", "dp_rx.c", "dp_peer.c", "peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_tx.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"],
     "output": run.stdout.strip(),
     "source_sha256": {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -219,6 +227,8 @@ print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon
             root / "tools/patches/ath12k-awdl-roc-nonblocking.patch",
             root / "tools/patches/ath12k-dp-peer-id-zero.patch",
             root / "tools/patches/ath12k-awdl-reinject-dedup-and-mon-drain.patch",
+            root / "tools/patches/ath12k-awdl-mon-dot11-offset.patch",
+            root / "tools/patches/ath12k-awdl-hw-datapath.patch",
         ]
     },
 }, indent=2) + "\n")

@@ -13,6 +13,10 @@
 #include <linux/kconfig.h>
 #if __STDC_HOSTED__
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/types.h>
+#define loff_t lx_loff_t
+#endif
 #endif
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;

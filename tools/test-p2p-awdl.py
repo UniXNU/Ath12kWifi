@@ -17,8 +17,10 @@ out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 
 compiler = shutil.which("clang") or "cc"
+resource = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip() + "/include"
 wmi_check = [
-    compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
+    compiler, "-fsyntax-only", "-ffreestanding", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
+    "-nostdinc", "-isystem", str(root / "shim/libc"), "-isystem", resource,
     "-include", "lx_pci.h",
     "-I", str(root / "shim/include"),
     "-I", str(root / "include"),
