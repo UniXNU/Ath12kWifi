@@ -18,6 +18,11 @@ struct sheng_driver {
   unsigned references;
   unsigned join_frequency;
   int closing, failed, drain_scheduled, scan_active, scan_aborting;
+  int external_eap, pmk_set;
+  u8 pending_m1_src[ETH_ALEN];
+  u8 pending_m1[512];
+  size_t pending_m1_len;
+  int pending_m1_encrypted;
 };
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
@@ -317,6 +322,12 @@ static int sheng_port(void *priv, int authorized)
 }
 static int sheng_operstate(void *priv, int state)
 {
+  struct sheng_driver *driver = priv;
+  /* When macOS eapolclient drives 802.1X, wpa_supplicant's internal eapol_sm is
+   * disabled, so eapol_sm_notify_portValid() never triggers set_supp_port().
+   * Mirror WPA_COMPLETED/DISCONNECTED operstate transitions onto SET_PORT here. */
+  if (driver->external_eap)
+    (void)sheng_port(priv, !!state);
   return sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, !!state);
 }
 static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
@@ -324,6 +335,8 @@ static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
 {
   struct sheng_driver *driver = priv;
   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
+  /* In external-EAP mode, macOS eapolclient owns EAP-Packet/EAPOL-Start; only forward EAPOL-Key (type 3). */
+  if (driver->external_eap && payload && length >= 2 && payload[1] != 3) return 0;
   if (!destination || protocol != ETH_P_EAPOL || link_id >= 0 ||
       sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_TX_EAPOL)) return -1;
   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, destination, ETH_ALEN) ||
@@ -331,6 +344,14 @@ static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
       nw_control_put_u32(&b, NW_CONTROL_ATTR_ETHERTYPE, protocol) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, !!no_encrypt)) return sheng_invalid(&b);
   return sheng_rpc(driver, &b, &reply);
+}
+void nw_sheng_set_external_eap(void *priv, int enabled)
+{
+  struct sheng_driver *driver = priv;
+  if (!driver) return;
+  driver->external_eap = !!enabled;
+  driver->pmk_set = 0;
+  driver->pending_m1_len = 0;
 }
 void nw_sheng_report_auth_failure(void *priv)
 {
@@ -456,11 +477,13 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       event.assoc_info.req_ies = nw_control_get(view, NW_CONTROL_ATTR_REQUEST_IE, &event.assoc_info.req_ies_len);
       event.assoc_info.freq = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       wpa_supplicant_event(driver->context, EVENT_ASSOC, &event);
+      if (driver->external_eap) nw_supplicant_external_eap_assoc(driver->context);
     }
     break;
   }
   case NW_CONTROL_DISCONNECTED:
     os_memset(driver->bssid, 0, ETH_ALEN);
+    driver->pmk_set = 0; driver->pending_m1_len = 0;
     event.deauth_info.addr = bssid;
     event.deauth_info.reason_code = sheng_value(view, NW_CONTROL_ATTR_REASON, WLAN_REASON_UNSPECIFIED);
     event.deauth_info.locally_generated = sheng_value(view, NW_CONTROL_ATTR_LOCAL_ONLY, 0);
@@ -472,7 +495,39 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     if (!event.eapol_rx.data || event.eapol_rx.data_len < 4) break;
     event.eapol_rx.encrypted = sheng_value(view, NW_CONTROL_ATTR_NO_ENCRYPT, 1) ? FRAME_NOT_ENCRYPTED : FRAME_ENCRYPTED;
     event.eapol_rx.link_id = -1;
+    if (driver->external_eap) {
+      if (event.eapol_rx.data[1] != 3) break;
+      if (!driver->pmk_set) {
+        if (event.eapol_rx.data_len <= sizeof(driver->pending_m1)) {
+          os_memcpy(driver->pending_m1_src, bssid, ETH_ALEN);
+          os_memcpy(driver->pending_m1, event.eapol_rx.data, event.eapol_rx.data_len);
+          driver->pending_m1_len = event.eapol_rx.data_len;
+          driver->pending_m1_encrypted = event.eapol_rx.encrypted;
+        }
+        break;
+      }
+    }
     wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event); break;
+  case NW_CONTROL_SET_PMK: {
+    size_t pmk_len = 0;
+    const u8 *pmk = nw_control_get(view, NW_CONTROL_ATTR_KEY, &pmk_len);
+    if (!pmk || pmk_len < 32) break;
+    nw_supplicant_install_pmk(driver->context, pmk, 32, bssid ? bssid : driver->bssid);
+    driver->pmk_set = 1;
+    if (driver->pending_m1_len >= 4) {
+      union wpa_event_data m1; os_memset(&m1, 0, sizeof(m1));
+      u8 copy[sizeof(driver->pending_m1)];
+      size_t copy_len = driver->pending_m1_len;
+      u8 src[ETH_ALEN]; os_memcpy(src, driver->pending_m1_src, ETH_ALEN);
+      os_memcpy(copy, driver->pending_m1, copy_len);
+      driver->pending_m1_len = 0;
+      m1.eapol_rx.src = src; m1.eapol_rx.data = copy; m1.eapol_rx.data_len = copy_len;
+      m1.eapol_rx.encrypted = driver->pending_m1_encrypted; m1.eapol_rx.link_id = -1;
+      wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &m1);
+      forced_memzero(copy, sizeof(copy));
+    }
+    break;
+  }
   case NW_CONTROL_EAPOL_STATUS:
     if (!frame || length < ETH_HLEN) break;
     event.eapol_tx_status.dst = frame;
@@ -542,7 +597,8 @@ static void *sheng_init(void *context, const char *ifname)
   driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_SAE | WPA_DRIVER_FLAGS_CONTROL_PORT;
   driver->capability.flags2 = WPA_DRIVER_FLAGS2_CONTROL_PORT_RX | WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS;
   driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA_PSK | WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |
-                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE;
+                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE |
+                                WPA_DRIVER_CAPA_KEY_MGMT_WPA2 | WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA256;
   driver->capability.auth = WPA_DRIVER_AUTH_OPEN;
   size_t cipher_length;
   const u8 *ciphers = nw_control_get(&reply, NW_CONTROL_ATTR_CIPHERS, &cipher_length);

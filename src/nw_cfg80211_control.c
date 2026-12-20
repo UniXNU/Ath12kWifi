@@ -8,6 +8,8 @@
 #include "cfg80211/trace.h"
 #include "nw_control_endpoint.h"
 #include "nw_cfg80211_control.h"
+#include "nw_events.h"
+#include "nw_abi.h"
 
 static struct net_device *primary;
 static struct nw_cfg80211_observer observer;
@@ -198,7 +200,9 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
   }
   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
       (group && !cipher_supported(&rdev->wiphy, group)) ||
-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE))
+      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 &&
+       akm != WLAN_AKM_SUITE_SAE && akm != WLAN_AKM_SUITE_8021X &&
+       akm != WLAN_AKM_SUITE_8021X_SHA256))
     return -EOPNOTSUPP;
   struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
   assoc_request.bss = find_bss(rdev, request);
@@ -541,10 +545,38 @@ void nl80211_send_disconnected(struct cfg80211_registered_device *rdev, struct n
   (void)rdev; (void)ie; (void)length;
   disconnected(dev, dev->ieee80211_ptr->u.client.connected_addr, reason, !from_ap);
 }
+int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt) {
+  if (!primary || !destination || !payload || length < 4 || length > 4096) return -EINVAL;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
+  if (!rdev || !rdev->ops->tx_control_port) return -EOPNOTSUPP;
+  if (!primary->ieee80211_ptr->connected) return -ENOTCONN;
+  u64 cookie = 0;
+  return rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(ETH_P_PAE), !!no_encrypt, -1, &cookie);
+}
 bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool unencrypted, int link_id) {
   if (dev != primary || !owner || link_id >= 0 || !skb_mac_header_was_set(skb) ||
       skb->protocol != cpu_to_be16(ETH_P_PAE) || skb->len < 4 || skb->len > 4096) return false;
   const struct ethhdr *ethernet = (const void *)skb_mac_header(skb);
+  /* When macOS eapolclient owns 802.1X EAP (external_eap), deliver non-EAPOL-Key frames
+   * (type 0=EAP-Packet, 1=EAPOL-Start, 2=EAPOL-Logoff) directly to en0 so eapolclient's
+   * PF_NDRV socket receives them; keep type 3 (EAPOL-Key) for wpa_supplicant's 4-way handshake. */
+  if (nw_wifi_external_eap_active()) {
+    u8 hdr4[4];
+    if (skb_copy_bits(skb, 0, hdr4, 4) == 0 && hdr4[1] != 3) {
+      size_t eth_len = ETH_HLEN + skb->len;
+      u8 *eth = kmalloc(eth_len, GFP_ATOMIC);
+      if (!eth) return false;
+      memcpy(eth, dev->dev_addr, ETH_ALEN);
+      memcpy(eth + ETH_ALEN, ethernet->h_source, ETH_ALEN);
+      eth[12] = 0x88; eth[13] = 0x8e;
+      if (skb_copy_bits(skb, 0, eth + ETH_HLEN, skb->len) == 0 && nw_events.rx) {
+        nw_events.rx(eth, eth_len);
+        if (nw_events.rx_flush) nw_events.rx_flush();
+      }
+      memzero_explicit(eth, eth_len); kfree(eth);
+      return true;
+    }
+  }
   size_t capacity = skb->len + 192, allocation = capacity + skb->len;
   u8 *bytes = kmalloc(allocation, GFP_ATOMIC); struct nw_control_builder b;
   if (!bytes) return false;

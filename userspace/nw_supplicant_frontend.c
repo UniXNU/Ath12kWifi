@@ -9,10 +9,33 @@
 #endif
 #include "ctrl_iface.h"
 #include "nw_abi.h"
+#include "rsn_supp/wpa.h"
+#include "eapol_supp/eapol_supp_sm.h"
 #include "nw_supplicant_frontend.h"
 
 extern void nw_sheng_report_auth_failure(void *priv);
 extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
+extern void nw_sheng_set_external_eap(void *priv, int enabled);
+
+void nw_supplicant_external_eap_assoc(void *context)
+{
+  struct wpa_supplicant *supplicant = context;
+  if (!supplicant) return;
+  eapol_sm_notify_portEnabled(supplicant->eapol, false);
+  wpa_sm_set_eapol(supplicant->wpa, NULL);
+  wpa_supplicant_req_auth_timeout(supplicant, 120, 0);
+}
+
+void nw_supplicant_install_pmk(void *context, const uint8_t *pmk, size_t pmk_len, const uint8_t *bssid)
+{
+  struct wpa_supplicant *supplicant = context;
+  if (!supplicant || !supplicant->wpa || !pmk || pmk_len < 32) return;
+  const u8 *peer = (bssid && !is_zero_ether_addr(bssid)) ? bssid : supplicant->bssid;
+  wpa_sm_set_eapol(supplicant->wpa, NULL);
+  wpa_sm_set_pmk(supplicant->wpa, pmk, 32, NULL, peer);
+  wpa_sm_pmksa_cache_add(supplicant->wpa, pmk, 32, NULL, peer, NULL);
+  wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
+}
 
 static int command(struct wpa_supplicant *supplicant, char *text, int network_id)
 {
@@ -71,56 +94,70 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     os_snprintf(text, sizeof(text), "SET_NETWORK %d bssid " MACSTR, id, MAC2STR(bssid));
     if (command(supplicant, text, 0)) goto fail;
   }
-  const char *key_mgmt = "NONE";
-  if (password_length == 64 && !hex_pmk) {
-#ifdef CONFIG_SAE
-    key_mgmt = "SAE";
-#else
-    goto fail;
-#endif
-  } else if (password_length == 64 && hex_pmk) {
-    /* A PMK the daemon derived (cipher 6) is no SAE password: SAE derives its PMK from the passphrase itself. With SAE
-     * listed too, a WPA2/WPA3 transition network would be joined by SAE and fail as a wrong key. */
-    key_mgmt = "WPA-PSK WPA-PSK-SHA256";
-  } else if (password_length) {
-#ifdef CONFIG_SAE
-    key_mgmt = "WPA-PSK WPA-PSK-SHA256 SAE";
-#else
-    key_mgmt = "WPA-PSK WPA-PSK-SHA256";
-#endif
-  }
-  os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id, key_mgmt);
-  if (command(supplicant, text, 0)) goto fail;
-  if (password_length) {
-    char encoded[4 * 64 + 1];
-    int result = 0;
-    if (password_length == 64 && hex_pmk) {
-      os_memcpy(encoded, password, 64); encoded[64] = 0;
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d psk %s", id, encoded);
-      result = command(supplicant, text, 0);
-    } else if (password_length == 64) {
-      /* P"..." is the form wpa_config_parse_string decodes; a plain quoted value is kept as written. */
-      printf_encode(encoded, sizeof(encoded), password, password_length);
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_password P\"%s\"", id, encoded);
-      result = command(supplicant, text, 0);
-    } else if (memchr(password, 0, password_length)) {
-      result = -1;
-    } else {
-      /* wpa_config_parse_psk keeps the bytes up to the last quote as they are (it decodes no escapes and refuses control
-       * characters), so the passphrase goes in unchanged: a quote, a backslash or UTF-8 in it stays what the user typed. */
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d psk \"%.*s\"", id, (int)password_length, (const char *)password);
-      result = command(supplicant, text, 0);
-    }
-    forced_memzero(encoded, sizeof(encoded)); forced_memzero(text, sizeof(text));
-    if (result) goto fail;
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto WPA RSN", id);
+  uint32_t ext_eap = 0;
+  if (nw_control_get_u32(event, NW_CONTROL_ATTR_EXTERNAL_EAP, &ext_eap)) ext_eap = 0;
+  nw_sheng_set_external_eap(supplicant->drv_priv, ext_eap != 0);
+  if (ext_eap) {
+    wpa_sm_set_eapol(supplicant->wpa, NULL);
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt WPA-EAP WPA-EAP-SHA256", id);
     if (command(supplicant, text, 0)) goto fail;
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP TKIP", id);
-    if (command(supplicant, text, 0)) goto fail;
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d group CCMP TKIP", id);
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto RSN", id);
     if (command(supplicant, text, 0)) goto fail;
     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
     if (command(supplicant, text, 0)) goto fail;
+  } else {
+    wpa_sm_set_eapol(supplicant->wpa, supplicant->eapol);
+    const char *key_mgmt = "NONE";
+    if (password_length == 64 && !hex_pmk) {
+#ifdef CONFIG_SAE
+      key_mgmt = "SAE";
+#else
+      goto fail;
+#endif
+    } else if (password_length == 64 && hex_pmk) {
+      /* A PMK the daemon derived (cipher 6) is no SAE password: SAE derives its PMK from the passphrase itself. With SAE
+       * listed too, a WPA2/WPA3 transition network would be joined by SAE and fail as a wrong key. */
+      key_mgmt = "WPA-PSK WPA-PSK-SHA256";
+    } else if (password_length) {
+#ifdef CONFIG_SAE
+      key_mgmt = "WPA-PSK WPA-PSK-SHA256 SAE";
+#else
+      key_mgmt = "WPA-PSK WPA-PSK-SHA256";
+#endif
+    }
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id, key_mgmt);
+    if (command(supplicant, text, 0)) goto fail;
+    if (password_length) {
+      char encoded[4 * 64 + 1];
+      int result = 0;
+      if (password_length == 64 && hex_pmk) {
+        os_memcpy(encoded, password, 64); encoded[64] = 0;
+        os_snprintf(text, sizeof(text), "SET_NETWORK %d psk %s", id, encoded);
+        result = command(supplicant, text, 0);
+      } else if (password_length == 64) {
+        /* P"..." is the form wpa_config_parse_string decodes; a plain quoted value is kept as written. */
+        printf_encode(encoded, sizeof(encoded), password, password_length);
+        os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_password P\"%s\"", id, encoded);
+        result = command(supplicant, text, 0);
+      } else if (memchr(password, 0, password_length)) {
+        result = -1;
+      } else {
+        /* wpa_config_parse_psk keeps the bytes up to the last quote as they are (it decodes no escapes and refuses control
+         * characters), so the passphrase goes in unchanged: a quote, a backslash or UTF-8 in it stays what the user typed. */
+        os_snprintf(text, sizeof(text), "SET_NETWORK %d psk \"%.*s\"", id, (int)password_length, (const char *)password);
+        result = command(supplicant, text, 0);
+      }
+      forced_memzero(encoded, sizeof(encoded)); forced_memzero(text, sizeof(text));
+      if (result) goto fail;
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d proto WPA RSN", id);
+      if (command(supplicant, text, 0)) goto fail;
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP TKIP", id);
+      if (command(supplicant, text, 0)) goto fail;
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d group CCMP TKIP", id);
+      if (command(supplicant, text, 0)) goto fail;
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
+      if (command(supplicant, text, 0)) goto fail;
+    }
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
   if (command(supplicant, text, 0)) goto fail;
