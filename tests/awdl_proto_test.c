@@ -81,6 +81,21 @@ static void test_election_tie_breakers_and_rssi_gate(void) {
   CHECK(self_p.election.dist_to_master == 1u);
   CHECK(self_p.stats.elections_changed >= 1u);
 
+  /* Single noisy -81 dBm monitor outlier or 0 (RX_FLAG_NO_SIGNAL_VAL) must NOT evict active sync master. */
+  uint32_t elec_before = self_p.stats.elections_changed;
+  CHECK(nw_awdl_proto_build_psf(&peer_p, 1025000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_6_MHZ, -81, 1025000ULL, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&self_p, &meta, frame, flen, 1025u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&self_p));
+  CHECK(self_p.stats.elections_changed == elec_before);
+  CHECK(nw_awdl_proto_build_psf(&peer_p, 1030000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_6_MHZ, 0, 1030000ULL, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&self_p, &meta, frame, flen, 1030u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&self_p));
+  CHECK(self_p.stats.elections_changed == elec_before);
+
   /* Phase resync hysteresis: small drift (< 1536 us) must be suppressed. */
   uint32_t resync_before = self_p.stats.resync_count;
   uint32_t supp_before = self_p.stats.resync_suppressed;

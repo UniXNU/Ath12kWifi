@@ -344,6 +344,16 @@ struct nw_awdl_rx_stats {
   uint32_t rx_dropped_full;
   uint32_t rx_dedup_dropped;
   uint32_t rx_ignored;
+  /* Last malformed Apple AWDL frame snapshot for live diagnostics. */
+  uint32_t last_mal_seq;
+  uint16_t last_mal_len;
+  uint16_t last_mal_off;
+  uint16_t last_mal_tlv_len;
+  uint8_t last_mal_subtype;
+  uint8_t last_mal_tlv_type;
+  uint8_t last_mal_reason;
+  uint8_t last_mal_sa[6];
+  uint8_t last_mal_tail[8];
 };
 
 struct nw_awdl_rx_dedup_entry {
