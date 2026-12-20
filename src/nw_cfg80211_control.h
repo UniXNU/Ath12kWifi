@@ -17,4 +17,5 @@ int nw_cfg80211_begin_attempt(void);
 int nw_cfg80211_set_power(int enabled);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);
+int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt);
 #endif
