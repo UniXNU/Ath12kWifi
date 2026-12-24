@@ -1,0 +1,28 @@
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -348,4 +348,25 @@
+ 
+ 	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++	/* WCN7850 may report ID zero for buffered group frames after DTIM.
++	 * Preserve a valid zero mapping. Only native Wi-Fi carries addr2 here.
++	 * This recovers the peer, never the hardware decryption verdict.
++	 */
++	if (!peer && !rxcb->peer_id && rxcb->is_mcbc &&
++	    rx_info->decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI &&
++	    msdu->len >= sizeof(struct ieee80211_hdr_3addr)) {
++		struct ath12k_dp *dp = dp_pdev->dp;
++		struct ath12k_dp_link_peer *link;
++
++		hdr = (struct ieee80211_hdr *)msdu->data;
++		spin_lock_bh(&dp->dp_lock);
++		link = ath12k_dp_link_peer_find_by_addr(dp, hdr->addr2);
++		if (link && link->dp_peer &&
++		    ath12k_dp_peer_find_by_peerid(dp_pdev, link->peer_id) == link->dp_peer) {
++			peer = link->dp_peer;
++			rxcb->peer_id = link->peer_id;
++			rx_info->peer_id = link->peer_id;
++		}
++		spin_unlock_bh(&dp->dp_lock);
++	}
+ 	if (peer) {
+ 		/* resetting mcbc bit because mcbc packets are unicast

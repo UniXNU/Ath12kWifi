@@ -29,7 +29,8 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-awdl-mon-dot11-offset.patch", ["wifi7/dp_mon.c"]),
            ("ath12k-awdl-hw-datapath.patch",
             ["core.h", "dp.c", "dp_tx.c", "peer.c", "wifi7/dp_tx.c",
-             "dp_rx.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c", "wmi.c", "mac.c"])]
+             "dp_rx.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c", "wmi.c", "mac.c"]),
+           ("ath12k-wifi7-group-peer.patch", ["wifi7/dp_rx.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}
