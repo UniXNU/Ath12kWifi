@@ -337,13 +337,13 @@
 +						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
 +						nw_awdl_mgmt_rx_hook(msdu->data + off, flen,
 +								     rx_info->rx_status->freq,
-+								     (s8)rx_info->rx_status->signal,
++								     (rx_info->rx_status->flag & RX_FLAG_NO_SIGNAL_VAL) ? -50 : (s8)rx_info->rx_status->signal,
 +								     ktime_get_ns() / 1000ULL);
 +					} else if (nw_awdl_is_data_frame(msdu->data + off, flen)) {
 +						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
 +						nw_awdl_data_rx_hook(msdu->data + off, flen,
 +								     rx_info->rx_status->freq,
-+								     (s8)rx_info->rx_status->signal);
++								     (rx_info->rx_status->flag & RX_FLAG_NO_SIGNAL_VAL) ? -50 : (s8)rx_info->rx_status->signal);
 +					}
 +				}
 +			}
@@ -500,7 +500,7 @@
 +				spin_unlock_bh(&ar->data_lock);
 +			}
 +
-+			if (ppduinfo->rssi_comb != 0 && ppduinfo->rssi_comb != 0x80) {
++			if (ab->hw_params->rxdma1_enable && ppduinfo->rssi_comb != 0 && ppduinfo->rssi_comb != 0x80) {
 +				s32 nf = 0, val;
 +				if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
 +					      ab->wmi_ab.svc_map)) {

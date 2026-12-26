@@ -2103,6 +2103,175 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_awdl_bridge_register_hw_dp(NULL, NULL);
 }
 
+static void awdl_roc_prelaunch_and_switch_latency_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  mock_roc_switch_delay_ms = 0; mock_roc_defer_ready = false;
+  awdl_rx_filter_state = 0; awdl_rx_filter_calls = 0;
+  warn_count = 0;
+
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+  nw_awdl_bridge_notify_country("CN");
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+
+  uint64_t t_base = (((ticks * 1000ULL) / 1048576ULL) + 2ULL) * 1048576ULL / 1000ULL;
+  ticks = t_base;
+  mock_roc_switch_delay_ms = 38u;
+  nw_mainline_run();
+  struct nw_awdl_ua_stats ua;
+  assert(nw_awdl_bridge_ua_stats_get(&ua) == 0 && ua.roc_lat_n >= 1u && ua.roc_lat_max_ms >= 38u);
+  struct nw_wifi_awdl_status st;
+  nw_wifi_awdl_status_get(&st);
+  assert(st.enabled == 1u && st.tx_psf >= 1u && st.tx_mif >= 1u);
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  struct nw_awdl_proto apple_peer;
+  const u8 apple_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x99};
+  assert(nw_awdl_proto_init(&apple_peer, apple_mac, t_base) == 0);
+  nw_awdl_proto_set_country(&apple_peer, "CN");
+  nw_awdl_proto_set_enabled(&apple_peer, true, NW_AWDL_OPER_MODE_AUTO, t_base);
+  apple_peer.election.self_metric = 520u;
+  apple_peer.election.master_metric = 520u;
+  u8 psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  ticks = t_base + 1049u + 96u;
+  nw_wifi_awdl_status_get(&st);
+  unsigned starts_before = hw_roc_starts;
+  unsigned cancels_before = hw_roc_cancels;
+  uint32_t mif_before = st.tx_mif;
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_before + 1u && hw_roc_freq == 5745u);
+  assert(hw_roc_cancels == cancels_before);
+  assert(p2p_roc.state == NW_ROC_ON_CHANNEL && hw_roc_running);
+  nw_wifi_awdl_status_get(&st);
+  assert(st.tx_mif > mif_before);
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  mock_roc_switch_delay_ms = 0u;
+  ticks = t_base + 2098u;
+  apple_peer.escalate_until_ms = ticks + 5000u;
+  assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  ticks = t_base + 3146u;
+  nw_wifi_stats.frames += 8u;
+  u8 tcp_syn[14 + 40 + 20];
+  memset(tcp_syn, 0, sizeof(tcp_syn));
+  memcpy(tcp_syn, apple_mac, 6u);
+  tcp_syn[12] = 0x86u; tcp_syn[13] = 0xddu;
+  tcp_syn[14] = 0x60u; tcp_syn[14 + 5] = 20u; tcp_syn[14 + 6] = 6u;
+  tcp_syn[14 + 40 + 12] = 0x50u; tcp_syn[14 + 40 + 13] = 0x02u;
+  assert(nw_wifi_awdl_tx(tcp_syn, sizeof(tcp_syn)) == 0);
+  hw_roc_last_duration = 0u;
+  nw_mainline_run();
+  assert(hw_roc_running && hw_roc_freq == 5745u && hw_roc_last_duration > 66u);
+  assert(awdl_rx_filter_state == 2);
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
+
+static void awdl_hwdp_cross5g_breath_regression(void) {
+  static const struct nw_awdl_hw_dp_ops mock_ops = {
+    .sync_vdev = hwdp_mock_sync_vdev,
+    .ensure_peer = hwdp_mock_ensure_peer,
+    .reset_peer = hwdp_mock_reset_peer,
+    .setup_rx_ba = hwdp_mock_setup_rx_ba,
+    .tx_data = hwdp_mock_tx_data,
+    .tx_mgmt = hwdp_mock_tx_mgmt,
+    .teardown = hwdp_mock_teardown,
+  };
+  memset(&hwdp_mock, 0, sizeof(hwdp_mock));
+  nw_awdl_bridge_register_hw_dp(&mock_ops, &hwdp_mock);
+  nw_awdl_set_dp_mode(4u);
+  assert(nw_awdl_get_dp_mode() == 4u);
+  hw_roc_starts = hw_roc_cancels = 0u;
+  hw_roc_running = false;
+
+  /* Cross-5G coexistence: en0 on 5220 MHz, AWDL HWDP on 5745 MHz. */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+  nw_awdl_bridge_notify_country("CN");
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  /* 1. Idle (no unicast trigger): HWDP must NOT spin up while en0 is connected. */
+  struct nw_awdl_dp_stats st;
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 0u && hwdp_mock.sync_calls == 0u);
+
+  /* 2. TCP SYN unicast trigger spins up HWDP VHT80 on 5745 MHz. */
+  const u8 peer_mac[6] = { 0x2au, 0x11u, 0x40u, 0x81u, 0x69u, 0xe6u };
+  u8 tcp_syn[14 + 40 + 20];
+  memset(tcp_syn, 0, sizeof(tcp_syn));
+  memcpy(tcp_syn, peer_mac, 6u);
+  tcp_syn[12] = 0x86u; tcp_syn[13] = 0xddu;
+  tcp_syn[14] = 0x60u; tcp_syn[14 + 5] = 20u; tcp_syn[14 + 6] = 6u;
+  tcp_syn[14 + 40 + 12] = 0x50u; tcp_syn[14 + 40 + 13] = 0x02u;
+  assert(nw_wifi_awdl_tx(tcp_syn, sizeof(tcp_syn)) == 0);
+  nw_mainline_run();
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 1u && hwdp_mock.last_freq == 5745u && hwdp_mock.last_bw == 80u);
+
+  /* 3. Continuous cross-5G transfer >= 2200 ms MUST trigger a 350 ms en0 beacon-breath
+   *    (teardown vdev, no ROC during breath) and immediately resume HWDP at +350 ms! */
+  unsigned td_before = hwdp_mock.teardown_calls;
+  for (unsigned step = 0u; step < 25u; step++) {
+    ticks += 100u;
+    assert(nw_wifi_awdl_tx(tcp_syn, sizeof(tcp_syn)) == 0);
+    nw_mainline_run();
+    if (hwdp_mock.teardown_calls > td_before) break;
+  }
+  assert(hwdp_mock.teardown_calls == td_before + 1u);
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 0u);
+  unsigned rocs_in_breath = hw_roc_starts;
+  ticks += 200u;
+  nw_mainline_run();
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 0u && hw_roc_starts == rocs_in_breath);
+  ticks += 200u;
+  nw_mainline_run();
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 1u && hwdp_mock.last_freq == 5745u);
+
+  /* 4. After 1600 ms of silence (> 1500 ms cross-5G hold), HWDP tears down cleanly. */
+  ticks += 1600u;
+  nw_mainline_run();
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 0u && hwdp_mock.teardown_calls >= td_before + 2u);
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_hw_dp(NULL, NULL);
+}
+
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -2168,6 +2337,8 @@ int main(void) {
   awdl_cd88av_reo_restore_and_stream_coex_regression(dev);
   wifi_perf_cd88aw_regression(dev);
   awdl_hwdp_ba_session_regression();
+  awdl_roc_prelaunch_and_switch_latency_regression(dev);
+  awdl_hwdp_cross5g_breath_regression();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

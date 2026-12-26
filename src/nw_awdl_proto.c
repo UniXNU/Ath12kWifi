@@ -1013,7 +1013,9 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
     const struct nw_awdl_peer *p = &proto->peers[i];
     if (!p->in_use || !p->has_election) continue;
-    if (p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
+    bool is_cur_sync = (memcmp(proto->election.sync_addr, p->mac, 6u) == 0);
+    int8_t rssi_floor = is_cur_sync ? (int8_t)(NW_AWDL_SYNC_MIN_RSSI_DBM - 6) : NW_AWDL_SYNC_MIN_RSSI_DBM;
+    if (p->rssi_dbm < rssi_floor) continue;
     if (!nw_p2p_mac_is_valid_unicast(p->election.master_addr)) continue;
 
     struct nw_awdl_election_state cand = p->election;
@@ -1354,8 +1356,21 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
   /* Auxiliary Apple AWDL Action subtypes (carrying 0x01/0x02/0x06 service TLVs)
    * refresh peer liveness and parse any sync/service TLVs without counting as malformed. */
 
+  bool is_new_peer = (find_peer(proto, meta->sa) == NULL);
   struct nw_awdl_peer *peer = find_or_alloc_peer(proto, meta->sa, now_ms);
-  peer->rssi_dbm = meta->rssi_dbm;
+  if (meta->rssi_dbm == 0) {
+    if (is_new_peer || peer->rssi_dbm == 0) peer->rssi_dbm = -50;
+  } else if (is_new_peer || peer->rssi_dbm == 0) {
+    peer->rssi_dbm = meta->rssi_dbm;
+  } else if (meta->rssi_dbm >= peer->rssi_dbm) {
+    /* Fast attack on improving RSSI; jump directly if >15 dB stronger (e.g. outlier recovery). */
+    peer->rssi_dbm = (meta->rssi_dbm - peer->rssi_dbm > 15)
+                   ? meta->rssi_dbm
+                   : (int8_t)(((int)peer->rssi_dbm + (int)meta->rssi_dbm) / 2);
+  } else {
+    /* Slow EWMA decay so a single noisy monitor RSSI dip cannot evict the active sync master. */
+    peer->rssi_dbm = (int8_t)(((int)peer->rssi_dbm * 3 + (int)meta->rssi_dbm) / 4);
+  }
   peer->last_freq_mhz = meta->freq_mhz;
   peer->last_seen_ms = now_ms;
   peer->last_rx_ts_us = meta->rx_ts_us;
