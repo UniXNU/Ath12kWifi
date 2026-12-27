@@ -17,6 +17,27 @@ static bool sa_query_registered;
 static bool radio_enabled = true;
 struct bss_snapshot { struct bss_snapshot *next; size_t length; u8 bytes[]; };
 static struct bss_snapshot *snapshot;
+static unsigned long scan_cache_mark;
+static bool scan_cache_mark_valid;
+
+void nw_cfg80211_scan_cache_discard(void) {
+  scan_cache_mark_valid = false;
+}
+
+int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success) {
+  if (!primary || dev != primary || !scan_cache_mark_valid) return 0;
+  scan_cache_mark_valid = false;
+  if (!success) return 0;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
+  bool updated = false;
+  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
+  struct cfg80211_internal_bss *entry;
+  list_for_each_entry(entry, &rdev->bss_list, list) {
+    if (time_after_eq(entry->ts, scan_cache_mark)) { updated = true; break; }
+  }
+  spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
+  return updated ? 1 : 0;
+}
 
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *value) {
   if (value) observer = *value; else memset(&observer, 0, sizeof(observer));
@@ -99,10 +120,13 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   if (ie_bytes) memcpy((u8 *)request->req.ie, ies, ie_bytes);
   eth_broadcast_addr(request->req.bssid);
   request->req.wdev = primary->ieee80211_ptr; request->req.wiphy = wiphy;
+  lx_now_ms();
   request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;
   rdev->scan_req = request;
+  scan_cache_mark = request->req.scan_start;
+  scan_cache_mark_valid = true;
   int result = cfg80211_scan(rdev);
-  if (result) { rdev->scan_req = NULL; kfree(request); return result; }
+  if (result) { scan_cache_mark_valid = false; rdev->scan_req = NULL; kfree(request); return result; }
   dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
   return 0;
 }
@@ -396,7 +420,7 @@ static void opened(void *unused, uint64_t session) { (void)unused; owner = sessi
 static void closed(void *unused, uint64_t session) {
   (void)unused;
   if (owner != session) return;
-  owner = 0; generation++; snapshot_free();
+  owner = 0; generation++; snapshot_free(); nw_cfg80211_scan_cache_discard();
   if (primary) {
     if (observer.before_radio_stop) observer.before_radio_stop();
     rtnl_lock();
@@ -409,6 +433,7 @@ static void closed(void *unused, uint64_t session) {
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
+  nw_cfg80211_scan_cache_discard();
   if (observer.before_begin_attempt) observer.before_begin_attempt();
   rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
   /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
@@ -423,6 +448,7 @@ int nw_cfg80211_begin_attempt(void) {
 }
 int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
+  nw_cfg80211_scan_cache_discard();
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
   rtnl_lock();
