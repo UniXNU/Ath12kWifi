@@ -246,8 +246,30 @@ bool lx_flush_work(struct work_struct *work) {
   flushing_depth--;
   return true;
 }
-bool lx_cancel_work_sync(struct work_struct *work) { BUG_ON(is_running(work)); return lx_cancel_work(work); }
-bool lx_cancel_delayed_sync(struct delayed_work *work) { BUG_ON(is_running(&work->work)); return lx_cancel_delayed(work); }
+/* One dispatcher runs every callback on one stack, so a wait inside a work (for
+ * example a firmware recovery wait) can pump the recovery work that cancels
+ * it. Linux blocks in that case until the running work finishes on its own
+ * thread; here the running work is an ancestor and cannot finish before the
+ * cancel returns. Log the site and let the caller and the running work unwind
+ * instead of halting the WiFi worker forever. */
+bool lx_cancel_work_sync(struct work_struct *work) {
+  if (is_running(work)) {
+    lx_log(4, "workqueue: cancel_work_sync on running work func%+ld caller%+ld",
+           (long)((uintptr_t)work->func - (uintptr_t)lx_cancel_work_sync),
+           (long)((uintptr_t)__builtin_return_address(0) - (uintptr_t)lx_cancel_work_sync));
+    return false;
+  }
+  return lx_cancel_work(work);
+}
+bool lx_cancel_delayed_sync(struct delayed_work *work) {
+  if (is_running(&work->work)) {
+    lx_log(4, "workqueue: cancel_delayed_work_sync on running work func%+ld caller%+ld",
+           (long)((uintptr_t)work->work.func - (uintptr_t)lx_cancel_delayed_sync),
+           (long)((uintptr_t)__builtin_return_address(0) - (uintptr_t)lx_cancel_delayed_sync));
+    return false;
+  }
+  return lx_cancel_delayed(work);
+}
 bool lx_flush_delayed(struct delayed_work *work) {
   if (work->armed) {
     struct workqueue_struct *queue = work->work.queue;
