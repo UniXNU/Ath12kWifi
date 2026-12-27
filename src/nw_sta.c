@@ -135,14 +135,14 @@ static void do_scan(const u8 *ssid, u8 len) {
   g_scan_running = 1; nw_wifi_stats.stage = 5;
   lx_log(6, "wifi: scan starts on %d channels", k);
   int r = g_ops->hw_scan(g_hw, g_vif, rq);
-  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (nw_events.scan_done) nw_events.scan_done(); }
+  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (nw_events.scan_done) nw_events.scan_done(0); }
   lx_free(rq); }
 void nw_sta_scan_done(bool aborted) {
   g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;
   lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);
   apply_country_from_scan();
   if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;
-  if (nw_events.scan_done) nw_events.scan_done(); }
+  if (nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }
 
 /* ---- element helpers ---- */
 static const u8 *find_ie(const u8 *ies, unsigned len, u8 id) { const struct element *e = cfg80211_find_elem_match(id, ies, len, 0, 0, 0); return e ? (const u8 *)e : 0; }

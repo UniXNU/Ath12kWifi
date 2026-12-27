@@ -17,4 +17,7 @@ int nw_cfg80211_begin_attempt(void);
 int nw_cfg80211_set_power(int enabled);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);
+/* Consumes the start mark of the last scan started by cfg80211_scan(): whether a BSS was added or refreshed after that point. */
+int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success);
+void nw_cfg80211_scan_cache_discard(void);
 #endif
