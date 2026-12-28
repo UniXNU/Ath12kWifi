@@ -166,6 +166,16 @@ static void independent_work(struct work_struct *work) { (void)work; ordered_seq
 static void ordered_last(struct work_struct *work) { (void)work; ordered_sequence[ordered_used++] = 4; }
 static void flushed_callback(struct work_struct *work) { (void)work; flush_calls++; }
 static void freeing_callback(struct work_struct *work) { freed_work_calls++; free(work); }
+static unsigned self_cancel_calls, self_cancel_delayed_calls;
+static void self_cancel_callback(struct work_struct *work) {
+  assert(!cancel_work_sync(work));
+  self_cancel_calls++;
+}
+static void self_cancel_delayed_callback(struct work_struct *work) {
+  struct delayed_work *delayed = container_of(work, struct delayed_work, work);
+  assert(!cancel_delayed_work_sync(delayed));
+  self_cancel_delayed_calls++;
+}
 static void workqueue_contracts(void) {
   ordered_queue = alloc_ordered_workqueue("radio-%u", WQ_MEM_RECLAIM, 3u);
   assert(ordered_queue && ordered_queue->max_active == 1 && !strcmp(ordered_queue->name, "radio-3"));
@@ -187,6 +197,11 @@ static void workqueue_contracts(void) {
   assert(queue_delayed_work(ordered_queue, &later, 1000) && cancel_delayed_work_sync(&later));
   struct work_struct *freed = malloc(sizeof(*freed)); assert(freed); INIT_WORK(freed, freeing_callback);
   assert(queue_work(ordered_queue, freed) && flush_work(freed) && freed_work_calls == 1);
+  DECLARE_WORK(self, self_cancel_callback); DECLARE_DELAYED_WORK(self_later, self_cancel_delayed_callback);
+  assert(queue_work(ordered_queue, &self));
+  flush_workqueue(ordered_queue); assert(self_cancel_calls == 1);
+  assert(queue_delayed_work(ordered_queue, &self_later, 0));
+  flush_workqueue(ordered_queue); assert(self_cancel_delayed_calls == 1);
   assert(queue_work(ordered_queue, &flushed));
   destroy_workqueue(ordered_queue); ordered_queue = NULL; assert(flush_calls == 3);
 }
