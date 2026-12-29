@@ -93,6 +93,8 @@ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
 int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
+void nw_wifi_power_save(int on);                  /* station power save, off by default; applied on the wireless worker */
+int nw_wifi_power_save_state(void);               /* 1 when the last request to switch it on was accepted */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
 /* MHI M3 across a platform sleep, with the radio already off: enter tells the firmware the host suspends (WMI WoW enable until HTC
  * suspend completes) and moves MHI to M3; leave moves it back to M0 and sends the WoW wakeup indication. Queued, run by the wireless
