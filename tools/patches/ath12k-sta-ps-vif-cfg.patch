@@ -1,0 +1,31 @@
+--- a/mac.c
++++ b/mac.c
+@@ -4356,6 +4356,8 @@
+ 	return ret;
+ }
+ 
++static void ath12k_mac_vif_setup_ps(struct ath12k_link_vif *arvif);
++
+ void ath12k_mac_op_vif_cfg_changed(struct ieee80211_hw *hw,
+ 				   struct ieee80211_vif *vif,
+ 				   u64 changed)
+@@ -4425,6 +4427,19 @@
+ 			}
+ 		}
+ 	}
++
++	/* mac80211 reports a power save change here, not through link_info_changed */
++	if (changed & BSS_CHANGED_PS) {
++		links = ahvif->links_map;
++		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
++			if (!arvif || !arvif->ar || !arvif->is_created ||
++			    !arvif->ar->ab->hw_params->supports_sta_ps)
++				continue;
++			ahvif->ps = vif->cfg.ps;
++			ath12k_mac_vif_setup_ps(arvif);
++		}
++	}
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);
+ 

@@ -838,6 +838,25 @@ static void transmit(void) {
     lx_shared_spin_unlock(&boundary_lock);
   }
 }
+/* Power save: mac80211 keeps the choice over reconnects, the firmware sleeps between beacons after 100 ms without traffic. */
+static int ps_want, ps_done, ps_now;
+void nw_wifi_power_save(int on) { WRITE_ONCE(ps_want, on != 0); }
+int nw_wifi_power_save_state(void) { return READ_ONCE(ps_now); }
+static void power_save_run(void) {
+  const int want = READ_ONCE(ps_want);
+  struct net_device *dev = nw_cfg80211_primary();
+  if (want == ps_done || !dev || !dev->ieee80211_ptr) return;
+  struct wireless_dev *wdev = dev->ieee80211_ptr;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
+  if (READ_ONCE(rdev->scan_req) || !rdev->ops->set_power_mgmt) return;   /* after the scan */
+  wiphy_lock(&rdev->wiphy);
+  const int result = rdev->ops->set_power_mgmt(&rdev->wiphy, dev, want, -1);
+  if (!result) wdev->ps = want;
+  wiphy_unlock(&rdev->wiphy);
+  ps_done = want;                                                        /* a refusal is not repeated */
+  if (!result) WRITE_ONCE(ps_now, want);
+  lx_log(6, "wifi: power save %s: %d", want ? "on" : "off", result);
+}
 void nw_mainline_run(void) {
   bool timed_out = false;
   enum nw_roc_end_reason roc_preempt = NW_ROC_END_NONE;
@@ -949,6 +968,7 @@ void nw_mainline_run(void) {
     struct net_device *dev = nw_cfg80211_primary();
     if (dev) channels_snapshot(dev);
   }
+  power_save_run();
   nw_mainline_poll();
 }
 static int nw_mainline_tx_pending(void) {
