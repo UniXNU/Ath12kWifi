@@ -315,6 +315,18 @@ static int sheng_port(void *priv, int authorized)
 {
   return sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
 }
+static void sheng_set_rekey_info(void *priv, const u8 *kek, size_t kek_len,
+                                 const u8 *kck, size_t kck_len, const u8 *replay_ctr)
+{
+  struct sheng_driver *driver = priv;
+  u8 bytes[192]; struct nw_control_builder b; struct nw_control_view reply;
+  if (!kek || kek_len != 16 || !kck || kck_len != 16 || !replay_ctr) return;
+  if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SET_REKEY_DATA)) return;
+  if (nw_control_put(&b, NW_CONTROL_ATTR_KEK, kek, kek_len) ||
+      nw_control_put(&b, NW_CONTROL_ATTR_KCK, kck, kck_len) ||
+      nw_control_put(&b, NW_CONTROL_ATTR_REPLAY_CTR, replay_ctr, 8)) { sheng_invalid(&b); return; }
+  (void)sheng_rpc(driver, &b, &reply);
+}
 static int sheng_operstate(void *priv, int state)
 {
   return sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, !!state);
@@ -575,6 +587,7 @@ const struct wpa_driver_ops wpa_driver_sheng_ops = {
   .scan2 = sheng_scan, .get_scan_results2 = sheng_scan_results,
   .authenticate = sheng_authenticate, .associate = sheng_associate,
   .deauthenticate = sheng_deauthenticate, .set_key = sheng_set_key,
+  .set_rekey_info = sheng_set_rekey_info,
   .set_supp_port = sheng_port, .set_operstate = sheng_operstate,
   .tx_control_port = sheng_eapol,
   .send_mlme = sheng_send_mlme, .send_action = sheng_send_action
