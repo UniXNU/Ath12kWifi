@@ -163,10 +163,12 @@ static void sync_p2p_coex_locked(void) {
 }
 
 static void before_radio_stop(void) {
+  nw_awdl_bridge_teardown_hwdp();
   nw_awdl_bridge_quiesce_p2p_device(NW_ROC_END_PREEMPT_SLEEP);
 }
 
 static void before_begin_attempt(void) {
+  nw_awdl_bridge_teardown_hwdp();
   nw_awdl_bridge_quiesce_p2p_device(NW_ROC_END_PREEMPT_ROAM);
   if (p2p_roc.state != NW_ROC_IDLE)
     (void)nw_roc_preempt(&p2p_roc, NW_ROC_END_PREEMPT_ROAM);

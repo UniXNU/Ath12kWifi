@@ -2097,6 +2097,16 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_wifi_tx_queue_stats_get(&tqs);
   assert(tqs.max_packets == 512u && tqs.max_bytes == 1024u * 1024u);
 
+  /* Station interface restart/radio stop preempts HWDP synchronously, before
+   * ath12k_mac_stop/start can clear allocated_vdev_map for vdev 0. */
+  unsigned before_teardown = hwdp_mock.teardown_calls;
+  nw_awdl_bridge_teardown_hwdp();
+  assert(hwdp_mock.teardown_calls == before_teardown + 1u);
+  nw_awdl_get_dp_stats(&st);
+  assert(st.vdev_active == 0u);
+  nw_awdl_bridge_teardown_hwdp();
+  assert(hwdp_mock.teardown_calls == before_teardown + 1u);
+
   /* Clean teardown. */
   assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
   nw_mainline_run();
