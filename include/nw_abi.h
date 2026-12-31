@@ -116,6 +116,16 @@ void nw_wifi_set_ipv6_addresses(const uint8_t *addrs, unsigned count);
 #define NW_WIFI_WOW_EVENT_GTK_REKEY_FAILURE (1u << 2)
 #define NW_WIFI_WOW_EVENT_MASK (NW_WIFI_WOW_EVENT_DISCONNECT | NW_WIFI_WOW_EVENT_MAGIC_PKT | NW_WIFI_WOW_EVENT_GTK_REKEY_FAILURE)
 void nw_wifi_set_wow_events(uint32_t events);
+/* WoW keep-association features armed at the next suspend: bit 0 ARP/NS offload, bit 1 GTK rekey offload,
+ * bit 2 hardware data filter, bit 3 keepalive. Default leaves ARP/NS off (it crashes this firmware on entry). */
+#define NW_WIFI_WOW_FEATURE_ARP_NS (1u << 0)
+#define NW_WIFI_WOW_FEATURE_GTK_REKEY (1u << 1)
+#define NW_WIFI_WOW_FEATURE_HW_FILTER (1u << 2)
+#define NW_WIFI_WOW_FEATURE_KEEPALIVE (1u << 3)
+#define NW_WIFI_WOW_FEATURES_MASK (NW_WIFI_WOW_FEATURE_ARP_NS | NW_WIFI_WOW_FEATURE_GTK_REKEY | \
+                                   NW_WIFI_WOW_FEATURE_HW_FILTER | NW_WIFI_WOW_FEATURE_KEEPALIVE)
+#define NW_WIFI_WOW_FEATURES_DEFAULT (NW_WIFI_WOW_FEATURE_GTK_REKEY | NW_WIFI_WOW_FEATURE_HW_FILTER | NW_WIFI_WOW_FEATURE_KEEPALIVE)
+void nw_wifi_set_wow_features(uint32_t features);
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */

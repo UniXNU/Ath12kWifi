@@ -41,6 +41,10 @@ static int has_text(const char *s, const char *w) {
 /* The first WMI command that times out: the copy engines' ring positions (host and device side) and the WMI credits are logged, then the device is
  * asked for its RAM dump, which shows where the firmware stands. */
 static int g_wmi_stuck;
+/* Incremented whenever the firmware/MHI reports a system error or restarts.  A firmware
+ * error during WoW leaves the real reset to MHI/ath12k's crash recovery; the WoW resume
+ * path must not queue a second reset over it. */
+static volatile uint32_t firmware_reset_seq;
 static void ring_state(struct ath12k_base *ab, int p) {
   struct ath12k_ce_pipe *pipe = &ab->ce.ce_pipe[p];
   if (pipe->src_ring) {
@@ -221,6 +225,8 @@ void nw_htt_ext_stats(struct ath12k_base *ab, struct sk_buff *skb) {
     p += tl; } }
 static void log_tap(int level, const char *line) {
   static int done; (void)level;
+  if (has_text(line, "System error detected") || has_text(line, "Requested to power ON"))
+    __atomic_fetch_add(&firmware_reset_seq, 1u, __ATOMIC_ACQ_REL);
   if (!g_wmi_stuck && has_text(line, "wmi command") && has_text(line, "timeout")) g_wmi_stuck = 1;
   if (done || !has_text(line, "MHI_CB_EE_RDDM") || !nw_board || !nw_board->bar) return;
   done = 1;
@@ -417,14 +423,20 @@ extern int ath12k_mac_wait_tx_complete(struct ath12k *ar);
 static int m3_request;   /* 1 M3 enter, 2 M3 leave, 3 WoW enter, 4 WoW leave, 0 none */
 static int m3_state;     /* NW_M3_* or a negative errno */
 static volatile uint32_t wow_keep_suspended;
+static volatile uint32_t wow_reset_seq_at_suspend;
 static uint32_t wow_arp_addrs[2];
 static volatile uint32_t wow_arp_count;
 static uint8_t wow_ipv6_addrs[WMI_IPV6_MAX_COUNT][16];
 static volatile uint32_t wow_ipv6_count;
 static volatile uint32_t wow_events = 0;
 static volatile uint32_t wow_events_armed;
+static volatile uint32_t wow_features = NW_WIFI_WOW_FEATURES_DEFAULT;
+static volatile uint32_t wow_features_armed = NW_WIFI_WOW_FEATURES_DEFAULT;
 void nw_wifi_set_wow_events(uint32_t events) {
   __atomic_store_n(&wow_events, events & NW_WIFI_WOW_EVENT_MASK, __ATOMIC_RELEASE);
+}
+void nw_wifi_set_wow_features(uint32_t features) {
+  __atomic_store_n(&wow_features, features & NW_WIFI_WOW_FEATURES_MASK, __ATOMIC_RELEASE);
 }
 void nw_wifi_set_arp_addresses(const uint32_t *addrs, unsigned count) {
   if (count > 2) count = 2;
@@ -460,10 +472,15 @@ static int m3_wow_enable(struct ath12k *ar) {
   return -ETIMEDOUT;
 }
 static int m3_wow_wakeup(struct ath12k *ar) {
+  const uint32_t seq = __atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE);
   reinit_completion(&ar->ab->wow.wakeup_completed);
   int r = ath12k_wmi_wow_host_wakeup_ind(ar);
   if (r) return r;
-  return wait_for_completion_timeout(&ar->ab->wow.wakeup_completed, 3 * HZ) ? 0 : -ETIMEDOUT;
+  for (int i = 0; i < 30; i++) {
+    if (wait_for_completion_timeout(&ar->ab->wow.wakeup_completed, HZ / 10)) return 0;
+    if (__atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE) != seq) return -EIO;
+  }
+  return -ETIMEDOUT;
 }
 static void m3_leave(struct ath12k *ar) {
   ath12k_hif_resume(ar->ab);
@@ -498,7 +515,7 @@ static int m3_run(int enter) {
  * firmware is told the host suspends while it keeps the link (ARP + GTK rekey offload, hardware multicast filter and null-frame
  * keepalive like wow.c), then MHI enters M3 and host interrupts are masked. Resume reverses the order and fetches the replay
  * counter the firmware advanced during a GTK rekey. */
-static void wow_keep_protocol_offload(struct ath12k *ar, bool enable) {
+static void wow_keep_protocol_offload(struct ath12k *ar, bool enable, uint32_t features) {
   struct ath12k_link_vif *arvif;
   list_for_each_entry(arvif, &ar->arvifs, list) {
     if (arvif != &arvif->ahvif->deflink) continue;
@@ -508,37 +525,42 @@ static void wow_keep_protocol_offload(struct ath12k *ar, bool enable) {
     uint32_t n6 = __atomic_load_n(&wow_ipv6_count, __ATOMIC_ACQUIRE);
     if (n4 > 2) n4 = 2;
     if (n6 > WMI_IPV6_MAX_COUNT) n6 = WMI_IPV6_MAX_COUNT;
-    if (n4 || n6) {
-      struct wmi_arp_ns_offload_arg offload = {};
-      memcpy(offload.mac_addr, arvif->ahvif->vif->addr, ETH_ALEN);
-      for (uint32_t i = 0; i < n4; i++) memcpy(offload.ipv4_addr[i], &wow_arp_addrs[i], 4);
-      for (uint32_t i = 0; i < n6; i++) {
-        memcpy(offload.ipv6_addr[i], wow_ipv6_addrs[i], 16);
-        offload.self_ipv6_addr[i][0] = 0xff;
-        offload.self_ipv6_addr[i][1] = 0x02;
-        offload.self_ipv6_addr[i][11] = 0x01;
-        offload.self_ipv6_addr[i][12] = 0xff;
-        memcpy(&offload.self_ipv6_addr[i][13], &wow_ipv6_addrs[i][13], 3);
-        offload.ipv6_type[i] = WMI_IPV6_UC_TYPE;
-      }
-      offload.ipv4_count = n4;
-      offload.ipv6_count = n6;
-      int r = ath12k_wmi_arp_ns_offload(ar, arvif, &offload, enable);
-      if (r) lx_log(4, "wifi: wow arp/ns offload %s vdev %u: %d", enable ? "enable" : "disable", arvif->vdev_id, r);
-      else lx_log(6, "wifi: wow arp/ns offload %s vdev %u (v4 %u v6 %u)", enable ? "enabled" : "disabled", arvif->vdev_id, n4, n6);
-    } else if (enable) lx_log(6, "wifi: wow arp/ns offload skipped (no IPv4/IPv6)");
-    if (arvif->rekey_data.enable_offload) {
-      if (!enable) {
-        int r = ath12k_wmi_gtk_rekey_getinfo(ar, arvif);
-        if (r) lx_log(4, "wifi: wow gtk getinfo vdev %u: %d", arvif->vdev_id, r);
-      }
-      int r = ath12k_wmi_gtk_rekey_offload(ar, arvif, enable);
-      if (r) lx_log(4, "wifi: wow gtk offload %s vdev %u: %d", enable ? "enable" : "disable", arvif->vdev_id, r);
-      else lx_log(6, "wifi: wow gtk offload %s vdev %u", enable ? "enabled" : "disabled", arvif->vdev_id);
-    } else if (enable) lx_log(6, "wifi: wow gtk offload skipped (no rekey data)");
+    if (features & NW_WIFI_WOW_FEATURE_ARP_NS) {
+      if (n4 || n6) {
+        struct wmi_arp_ns_offload_arg offload = {};
+        memcpy(offload.mac_addr, arvif->ahvif->vif->addr, ETH_ALEN);
+        for (uint32_t i = 0; i < n4; i++) memcpy(offload.ipv4_addr[i], &wow_arp_addrs[i], 4);
+        for (uint32_t i = 0; i < n6; i++) {
+          memcpy(offload.ipv6_addr[i], wow_ipv6_addrs[i], 16);
+          offload.self_ipv6_addr[i][0] = 0xff;
+          offload.self_ipv6_addr[i][1] = 0x02;
+          offload.self_ipv6_addr[i][11] = 0x01;
+          offload.self_ipv6_addr[i][12] = 0xff;
+          memcpy(&offload.self_ipv6_addr[i][13], &wow_ipv6_addrs[i][13], 3);
+          offload.ipv6_type[i] = WMI_IPV6_UC_TYPE;
+        }
+        offload.ipv4_count = n4;
+        offload.ipv6_count = n6;
+        int r = ath12k_wmi_arp_ns_offload(ar, arvif, &offload, enable);
+        if (r) lx_log(4, "wifi: wow arp/ns offload %s vdev %u: %d", enable ? "enable" : "disable", arvif->vdev_id, r);
+        else lx_log(6, "wifi: wow arp/ns offload %s vdev %u (v4 %u v6 %u)", enable ? "enabled" : "disabled", arvif->vdev_id, n4, n6);
+      } else if (enable) lx_log(6, "wifi: wow arp/ns offload skipped (no IPv4/IPv6)");
+    } else if (enable) lx_log(6, "wifi: wow arp/ns offload disabled by features");
+    if (features & NW_WIFI_WOW_FEATURE_GTK_REKEY) {
+      if (arvif->rekey_data.enable_offload) {
+        if (!enable) {
+          int r = ath12k_wmi_gtk_rekey_getinfo(ar, arvif);
+          if (r) lx_log(4, "wifi: wow gtk getinfo vdev %u: %d", arvif->vdev_id, r);
+        }
+        int r = ath12k_wmi_gtk_rekey_offload(ar, arvif, enable);
+        if (r) lx_log(4, "wifi: wow gtk offload %s vdev %u: %d", enable ? "enable" : "disable", arvif->vdev_id, r);
+        else lx_log(6, "wifi: wow gtk offload %s vdev %u", enable ? "enabled" : "disabled", arvif->vdev_id);
+      } else if (enable) lx_log(6, "wifi: wow gtk offload skipped (no rekey data)");
+    } else if (enable) lx_log(6, "wifi: wow gtk offload disabled by features");
   }
 }
-static void wow_keep_hw_filter(struct ath12k *ar, bool enable) {
+static void wow_keep_hw_filter(struct ath12k *ar, bool enable, uint32_t features) {
+  if (!(features & NW_WIFI_WOW_FEATURE_HW_FILTER)) return;
   struct ath12k_link_vif *arvif;
   list_for_each_entry(arvif, &ar->arvifs, list) {
     if (arvif != &arvif->ahvif->deflink) continue;
@@ -551,7 +573,8 @@ static void wow_keep_hw_filter(struct ath12k *ar, bool enable) {
     if (r) lx_log(4, "wifi: wow filter vdev %u %s: %d", arvif->vdev_id, enable ? "set" : "clear", r);
   }
 }
-static void wow_keep_keepalive(struct ath12k *ar, bool enable) {
+static void wow_keep_keepalive(struct ath12k *ar, bool enable, uint32_t features) {
+  if (!(features & NW_WIFI_WOW_FEATURE_KEEPALIVE)) return;
   struct ath12k_link_vif *arvif;
   list_for_each_entry(arvif, &ar->arvifs, list) {
     if (arvif != &arvif->ahvif->deflink) continue;
@@ -611,15 +634,20 @@ static void wow_keep_wakeup_events(struct ath12k *ar, bool enable) {
   }
 }
 static void wow_keep_sta_config(struct ath12k *ar, bool enable) {
+  uint32_t features;
   if (enable) {
+    features = __atomic_load_n(&wow_features, __ATOMIC_ACQUIRE) & NW_WIFI_WOW_FEATURES_MASK;
+    __atomic_store_n(&wow_features_armed, features, __ATOMIC_RELEASE);
+    lx_log(6, "wifi: wow features 0x%x", features);
     wow_keep_wakeup_events(ar, true);
-    wow_keep_protocol_offload(ar, true);
-    wow_keep_hw_filter(ar, true);
-    wow_keep_keepalive(ar, true);
+    wow_keep_protocol_offload(ar, true, features);
+    wow_keep_hw_filter(ar, true, features);
+    wow_keep_keepalive(ar, true, features);
   } else {
-    wow_keep_hw_filter(ar, false);
-    wow_keep_protocol_offload(ar, false);
-    wow_keep_keepalive(ar, false);
+    features = __atomic_load_n(&wow_features_armed, __ATOMIC_ACQUIRE);
+    wow_keep_hw_filter(ar, false, features);
+    wow_keep_protocol_offload(ar, false, features);
+    wow_keep_keepalive(ar, false, features);
     wow_keep_wakeup_events(ar, false);
   }
   lx_log(6, "wifi: wow station config %s done", enable ? "set" : "clear");
@@ -661,6 +689,7 @@ static int wow_keep_enter(void) {
     wow_keep_sta_config(ar, false);
     return r ? r : -EIO;
   }
+  __atomic_store_n(&wow_reset_seq_at_suspend, __atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
   __atomic_store_n(&wow_keep_suspended, 1u, __ATOMIC_RELEASE);
   lx_log(6, "wifi: wow suspended, mhi state %d", mhi->dev_state);
   return NW_M3_SUSPENDED;
@@ -700,8 +729,15 @@ static int wow_keep_leave(void) {
   struct ath12k_pci *ab_pci = ath12k_pci_priv(ar->ab);
   struct mhi_controller *mhi = ab_pci->mhi_ctrl;
   const bool was_suspended = __atomic_exchange_n(&wow_keep_suspended, 0u, __ATOMIC_ACQ_REL) != 0u;
+  const uint32_t reset_seq = was_suspended
+      ? __atomic_load_n(&wow_reset_seq_at_suspend, __ATOMIC_ACQUIRE)
+      : __atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE);
   if (mhi->dev_state != MHI_STATE_M3) {
     lx_log(4, "wifi: wow resume without M3, mhi state %d (suspended %d)", mhi->dev_state, was_suspended);
+    if (was_suspended && __atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE) != reset_seq) {
+      lx_log(4, "wifi: wow resume interrupted by firmware reset");
+      return -EIO;
+    }
     if (!was_suspended || mhi_awake_state(mhi->dev_state)) return NW_M3_AWAKE;
   } else {
     m3_leave(ar);
@@ -711,6 +747,10 @@ static int wow_keep_leave(void) {
     int fr = m3_force_resume(ar, mhi);
     if (fr) {
       lx_log(4, "wifi: forced MHI resume failed: %d (live %d dev %d pm %u)", fr, (int)live, mhi->dev_state, mhi->pm_state);
+      if (__atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE) != reset_seq) {
+        lx_log(4, "wifi: wow resume interrupted by firmware reset");
+        return -EIO;
+      }
       wow_keep_recover(ar, "MHI resume failed");
       return -EIO;
     }
@@ -719,6 +759,11 @@ static int wow_keep_leave(void) {
   int r = m3_wow_wakeup(ar);
   if (r) {
     lx_log(4, "wifi: wow wakeup failed: %d (live %d dev %d pm %u)", r, (int)mhi_get_mhi_state(mhi), mhi->dev_state, mhi->pm_state);
+    if (__atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE) != reset_seq) {
+      lx_log(4, "wifi: wow resume interrupted by firmware reset (seq %u -> %u)", reset_seq,
+             __atomic_load_n(&firmware_reset_seq, __ATOMIC_ACQUIRE));
+      return r;
+    }
     wow_keep_recover(ar, "wakeup not confirmed");
     return r;
   }
