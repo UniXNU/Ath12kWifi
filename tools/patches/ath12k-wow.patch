@@ -1,0 +1,24 @@
+From: UniXNU Contributors
+Subject: [PATCH] wifi: ath12k: build WoW without CONFIG_PM
+
+--- a/wow.c
++++ b/wow.c
+@@ -1040,7 +1040,6 @@
+ 
+ 	ar->wow.max_num_patterns = ATH12K_WOW_PATTERNS;
+ 	ar->wow.wowlan_support.n_patterns = ar->wow.max_num_patterns;
+-	ar->ah->hw->wiphy->wowlan = &ar->wow.wowlan_support;
+ 
+ 	device_set_wakeup_capable(ar->ab->dev, true);
+ 
+--- a/wow.h
++++ b/wow.h
+@@ -32,7 +32,7 @@
+ 	__be16 eth_type;
+ } __packed;
+ 
+-#ifdef CONFIG_PM
++#if 1 /* the module calls these itself; CONFIG_PM would change the layout of mac80211's structures */
+ 
+ int ath12k_wow_init(struct ath12k *ar);
+ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,

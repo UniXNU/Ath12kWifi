@@ -202,8 +202,17 @@ struct reserved_mem { phys_addr_t base, size; };
 struct resource { phys_addr_t start, end; };
 #define IPV6_ADDR_SCOPE_LINKLOCAL 2
 #define IPV6_ADDR_SCOPE_GLOBAL 14
-struct inet6_ifaddr { int unused; }; struct inet6_dev { int unused; }; struct ifacaddr6 { int unused; };
-#define ipv6_addr_src_scope(a) 0
+struct in6_addr { union { u8 u6_addr8[16]; __be16 u6_addr16[8]; __be32 u6_addr32[4]; } in6_u; };   /* uapi/linux/in6.h */
+#define s6_addr in6_u.u6_addr8
+#define device_set_wakeup_capable(d, on) ((void)(d))   /* the board arms the interrupt */
+#define device_set_wakeup_enable(d, on) ((void)(d))
+struct inet6_ifaddr { struct in6_addr addr; u32 flags; struct list_head if_list; };
+struct ifacaddr6 { struct in6_addr aca_addr; struct ifacaddr6 *aca_next; };
+struct inet6_dev { rwlock_t lock; struct list_head addr_list; struct ifacaddr6 *ac_list; };
+struct inet6_dev *nw_in6_dev(void);   /* the addresses given with nw_wifi_wow_request */
+static inline int ipv6_addr_src_scope(const struct in6_addr *a) {
+  return a->s6_addr[0] == 0xfe && (a->s6_addr[1] & 0xc0) == 0x80 ? IPV6_ADDR_SCOPE_LINKLOCAL : IPV6_ADDR_SCOPE_GLOBAL;
+}
 #define QCOM_SCM_LX 1
 #define DEFINE_MUTEX(n) struct mutex n = { 0 }
 #define isprint(c) ((unsigned)(c) - 32u < 95u)
@@ -258,7 +267,8 @@ int crypto_shash_update(struct shash_desc *d, const u8 *data, unsigned int len);
 int crypto_shash_final(struct shash_desc *d, u8 *out);
 #define SHASH_DESC_ON_STACK(d, t) struct shash_desc d##_store; struct shash_desc *d = &d##_store; d->tfm = (t)
 #define dev_coredumpv(d, p, n, f) lx_free(p)
-#define in6_dev_get(d) ((struct inet6_dev *)0)
+#define in6_dev_get(d) nw_in6_dev()
+#define in6_dev_put(d) ((void)0)
 int skb_cow_data(struct sk_buff *s, int tail, struct sk_buff **trailer);
 void *pskb_put(struct sk_buff *s, struct sk_buff *tail, int n);
 struct sk_buff *skb_realloc_headroom(struct sk_buff *s, unsigned int h);

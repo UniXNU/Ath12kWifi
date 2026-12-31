@@ -111,6 +111,7 @@ ath12k:peer.c
 ath12k:qmi.c
 ath12k:reg.c
 ath12k:wmi.c
+ath12k:wow.c
 ath12k:wifi7/ce.c
 ath12k:wifi7/core.c
 ath12k:wifi7/dp.c
