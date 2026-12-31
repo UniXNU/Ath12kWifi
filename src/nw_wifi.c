@@ -13,6 +13,7 @@
 #include "nw_events.h"
 #include "nw_control_endpoint.h"
 #include "pci.h"
+#include "mhi.h"
 #include "hif.h"
 #include "wmi.h"
 #include "dp_cmn.h"
@@ -412,6 +413,7 @@ static void receive_report(void) {
  * stays up, and clears them on resume. MHI stays in M3 during platform sleep instead of waking a firmware that was left at M0. */
 extern int ath12k_mac_vif_set_keepalive(struct ath12k_link_vif *arvif,
                                         enum wmi_sta_keepalive_method method, u32 interval);
+extern int ath12k_mac_wait_tx_complete(struct ath12k *ar);
 static int m3_request;   /* 1 M3 enter, 2 M3 leave, 3 WoW enter, 4 WoW leave, 0 none */
 static int m3_state;     /* NW_M3_* or a negative errno */
 static volatile uint32_t wow_keep_suspended;
@@ -640,6 +642,8 @@ static int wow_keep_enter(void) {
   if (!ar) return -ENODEV;
   struct mhi_controller *mhi = ath12k_pci_priv(ar->ab)->mhi_ctrl;
   lx_log(6, "wifi: wow suspend start, mhi state %d", mhi->dev_state);
+  int tx = ath12k_mac_wait_tx_complete(ar);
+  if (tx) lx_log(4, "wifi: wow tx drain returned %d", tx);
   wow_keep_sta_config(ar, true);
   int r = wow_keep_enable(ar);
   if (r) {
@@ -661,22 +665,66 @@ static int wow_keep_enter(void) {
   lx_log(6, "wifi: wow suspended, mhi state %d", mhi->dev_state);
   return NW_M3_SUSPENDED;
 }
+/* The firmware can stop answering after a long WoW sleep: MHI does not return to M0 or the WoW wakeup
+ * indication is never confirmed.  The station then still scans but cannot associate until the chip is
+ * reset.  Queue the same crash recovery a firmware RAM dump uses (ath12k_core_reset), first clearing
+ * the suspend state bit a failed resume leaves behind so its power-down step can run. */
+static void wow_keep_recover(struct ath12k *ar, const char *why) {
+  struct ath12k_base *ab = ar->ab;
+  struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+  struct mhi_controller *mhi = ab_pci->mhi_ctrl;
+  lx_log(4, "wifi: wow resume failed (%s), resetting firmware (mhi %d dev %d pm %u)", why,
+         (int)mhi_get_mhi_state(mhi), mhi->dev_state, mhi->pm_state);
+  clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
+  set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+  set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+  queue_work(ab->workqueue_aux, &ab->reset_work);
+}
+static bool mhi_awake_state(enum mhi_state state) {
+  return state == MHI_STATE_M0 || state == MHI_STATE_M1 || state == MHI_STATE_M2;
+}
+/* Like ath11k_mhi_resume: a device that left M3 on its own is still functional, while the normal
+ * mhi_pm_resume refuses it ("Resuming from non M3 state") and leaves the host side suspended. */
+static int m3_force_resume(struct ath12k *ar, struct mhi_controller *mhi) {
+  struct ath12k_pci *ab_pci = ath12k_pci_priv(ar->ab);
+  int r = mhi_pm_resume_force(mhi);
+  if (r) return r;
+  clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
+  ath12k_hif_ce_irq_enable(ar->ab);
+  ath12k_hif_irq_enable(ar->ab);
+  return 0;
+}
 static int wow_keep_leave(void) {
   struct ath12k *ar = g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
   if (!ar) return -ENODEV;
-  struct mhi_controller *mhi = ath12k_pci_priv(ar->ab)->mhi_ctrl;
+  struct ath12k_pci *ab_pci = ath12k_pci_priv(ar->ab);
+  struct mhi_controller *mhi = ab_pci->mhi_ctrl;
+  const bool was_suspended = __atomic_exchange_n(&wow_keep_suspended, 0u, __ATOMIC_ACQ_REL) != 0u;
   if (mhi->dev_state != MHI_STATE_M3) {
-    lx_log(4, "wifi: wow resume without M3, mhi state %d", mhi->dev_state);
-    __atomic_store_n(&wow_keep_suspended, 0u, __ATOMIC_RELEASE);
-    return NW_M3_AWAKE;
+    lx_log(4, "wifi: wow resume without M3, mhi state %d (suspended %d)", mhi->dev_state, was_suspended);
+    if (!was_suspended || mhi_awake_state(mhi->dev_state)) return NW_M3_AWAKE;
+  } else {
+    m3_leave(ar);
   }
-  m3_leave(ar);
+  const enum mhi_state live = mhi_get_mhi_state(mhi);
+  if (test_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state) || !mhi_awake_state(live)) {
+    int fr = m3_force_resume(ar, mhi);
+    if (fr) {
+      lx_log(4, "wifi: forced MHI resume failed: %d (live %d dev %d pm %u)", fr, (int)live, mhi->dev_state, mhi->pm_state);
+      wow_keep_recover(ar, "MHI resume failed");
+      return -EIO;
+    }
+    lx_log(6, "wifi: forced MHI resume ok (live %d dev %d)", (int)mhi_get_mhi_state(mhi), mhi->dev_state);
+  }
   int r = m3_wow_wakeup(ar);
-  if (r) lx_log(4, "wifi: wow wakeup failed: %d", r);
+  if (r) {
+    lx_log(4, "wifi: wow wakeup failed: %d (live %d dev %d pm %u)", r, (int)mhi_get_mhi_state(mhi), mhi->dev_state, mhi->pm_state);
+    wow_keep_recover(ar, "wakeup not confirmed");
+    return r;
+  }
   wow_keep_sta_config(ar, false);
-  __atomic_store_n(&wow_keep_suspended, 0u, __ATOMIC_RELEASE);
-  lx_log(6, "wifi: wow resumed (wakeup %d, mhi state %d)", r, mhi->dev_state);
-  return r ? r : NW_M3_AWAKE;
+  lx_log(6, "wifi: wow resumed (wakeup 0, mhi state %d)", mhi->dev_state);
+  return NW_M3_AWAKE;
 }
 
 /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
