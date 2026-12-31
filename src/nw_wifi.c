@@ -485,7 +485,15 @@ int nw_wifi_step(void) {
   return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
 void nw_wifi_stop(void) {
   nw_mainline_shutdown(); nw_wifi_control_shutdown();
-  if (pci_started) { ath12k_wifi7_pci_exit(); pci_started = false; }
+  if (pci_started) {
+    /* The cold-sleep path cuts the WCN rails right after this returns, so the
+     * firmware does not need to answer a QMI mode-off (which waits 10 s). */
+    if (g_hw) {
+      struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+      if (ar && ar->ab) set_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags);
+    }
+    ath12k_wifi7_pci_exit(); pci_started = false;
+  }
   if (qrtr_started) { nw_qrtr_mhi_unregister(); qrtr_started = false; }
   if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }
   if (mac_started) { lx_exit_ieee80211_exit(); mac_started = false; }

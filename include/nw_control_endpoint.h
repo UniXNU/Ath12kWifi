@@ -30,6 +30,7 @@ void nw_wifi_control_shutdown(void);
 /* Native socket callbacks may run on any thread. receive copies once from its
  * owning mbuf through reader; activation waits for the first valid request. */
 int nw_wifi_control_attach(uint64_t *session);
+int nw_wifi_control_reattach(uint64_t session);
 void nw_wifi_control_detach(uint64_t session);
 int nw_wifi_control_receive(uint64_t session, size_t length, int (*reader)(void *, void *, size_t), void *context);
 void nw_wifi_control_writable(uint64_t session);
