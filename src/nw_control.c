@@ -150,6 +150,25 @@ int nw_wifi_control_attach(uint64_t *session) {
   created->close = (struct control_item){ .kind = ITEM_CLOSE, .session = next_session, .owner = created };
   client = created; stats.connections++; tx_ready = true; *session = next_session; lx_shared_spin_unlock(&control_lock); return NW_CONTROL_OK;
 }
+int nw_wifi_control_reattach(uint64_t session) {
+  if (!session) return NW_CONTROL_INVALID;
+  lx_shared_spin_lock(&control_lock); bool busy = bound && client; lx_shared_spin_unlock(&control_lock);
+  if (busy) return NW_CONTROL_BUSY;
+  struct control_client *created = lx_alloc(sizeof(*created), 1); if (!created) return NW_CONTROL_NO_MEMORY;
+  lx_shared_spin_lock(&control_lock);
+  if (!bound || client || stats.rx_items >= ITEM_LIMIT - 1) {
+    int result = bound ? NW_CONTROL_BUSY : NW_CONTROL_NOT_READY; lx_shared_spin_unlock(&control_lock); lx_free(created); return result;
+  }
+  created->session = session;
+  created->activated = true;
+  created->open = (struct control_item){ .kind = ITEM_OPEN, .session = session, .owner = created };
+  created->close = (struct control_item){ .kind = ITEM_CLOSE, .session = session, .owner = created };
+  client = created; push(&rx_head, &rx_tail, &created->open); stats.rx_items++; tx_ready = true;
+  lx_shared_spin_unlock(&control_lock);
+  queue_work(system_wq, &control_work);
+  wake_worker();
+  return NW_CONTROL_OK;
+}
 int nw_wifi_control_receive(uint64_t session, size_t length, int (*reader)(void *, void *, size_t), void *context) {
   if (!reader || length < NW_CONTROL_HEADER_SIZE || length > NW_CONTROL_MAX_MESSAGE) return NW_CONTROL_INVALID;
   if (!active(session)) return NW_CONTROL_NOT_READY;

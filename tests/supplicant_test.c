@@ -70,7 +70,7 @@ static const u8 rsnxe_h2e[] = {WLAN_EID_RSNX, 1, 0x20};
 static const u8 *password = (const u8 *)"offline-passphrase";
 static const char passphrase_marks[] = "pa\"ss\\w\xc3\xb6rd-1";
 static int user_fd, kernel_fd, stopping, finished;
-static _Atomic unsigned ptk_installs, gtk_installs, igtk_installs, m2_seen, m4_seen, rekey_seen, authorized, wrong_key_reports;
+static _Atomic unsigned ptk_installs, gtk_installs, igtk_installs, m2_seen, m4_seen, rekey_seen, rekey_data_seen, authorized, wrong_key_reports;
 static _Atomic unsigned sae_commits_seen, sae_confirms_seen;
 static uint64_t session = 0x123456789abULL, generation = 30;
 static struct wpa_ptk ptk;
@@ -584,6 +584,15 @@ static void *kernel(void *unused)
     }
     case NW_CONTROL_SET_OPERSTATE: break;
     case NW_CONTROL_DEAUTHENTICATE: break;
+    case NW_CONTROL_SET_REKEY_DATA: {
+      size_t kck_len = 0, kek_len = 0, replay_len = 0;
+      const u8 *kck = nw_control_get(&request, NW_CONTROL_ATTR_KCK, &kck_len);
+      const u8 *kek = nw_control_get(&request, NW_CONTROL_ATTR_KEK, &kek_len);
+      const u8 *replay = nw_control_get(&request, NW_CONTROL_ATTR_REPLAY_CTR, &replay_len);
+      assert(kck && kck_len == 16 && kek && kek_len == 16 && replay && replay_len == 8);
+      rekey_data_seen++;
+      break;
+    }
     case NW_CONTROL_TX_EAPOL: transmitted(&request); break;
     case NW_CONTROL_REPORT_RESULT: {
       uint32_t status;
@@ -712,23 +721,24 @@ static void check(void *unused, void *unused2)
   if ((open_network && supplicant->wpa_state == WPA_COMPLETED) || __atomic_load_n(&finished, __ATOMIC_ACQUIRE)) {
     if (wrong_password) {
       assert(supplicant->wpa_state != WPA_COMPLETED && wrong_key_reports == 1 && m2_seen == 1);
-      assert(!ptk_installs && !gtk_installs && !m4_seen && !authorized);
+      assert(!ptk_installs && !gtk_installs && !m4_seen && !rekey_data_seen && !authorized);
       passed = 1; eloop_terminate(); return;
     }
     if (wrong_sae || wrong_sae_local) {
       assert(supplicant->wpa_state != WPA_COMPLETED && wrong_key_reports == 1);
       assert(sae_commits_seen == 1 && sae_confirms_seen == 1);
-      assert(!ptk_installs && !gtk_installs && !m2_seen && !authorized);
+      assert(!ptk_installs && !gtk_installs && !m2_seen && !rekey_data_seen && !authorized);
       passed = 1; eloop_terminate(); return;
     }
     assert(supplicant->wpa_state == WPA_COMPLETED);
     assert(supplicant->current_ssid && supplicant->current_ssid->bssid_set &&
            !os_memcmp(supplicant->current_ssid->bssid, ap, ETH_ALEN));
     if (open_network) {
-      assert(!ptk_installs && !gtk_installs && !m2_seen && !m4_seen && !rekey_seen && authorized);
+      assert(!ptk_installs && !gtk_installs && !m2_seen && !m4_seen && !rekey_seen && !rekey_data_seen && authorized);
       power_waits_for_selection();
       passed = 1; eloop_terminate(); return;
     }
+    assert(rekey_data_seen >= 1);
     if (wpa1_mode) {
       assert(ptk_installs == 1 && gtk_installs == 2 && m2_seen == 1 && m4_seen == 1 && rekey_seen == 1);
     } else {

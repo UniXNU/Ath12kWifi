@@ -94,15 +94,38 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
 void nw_wifi_disconnect(void);
 int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
-/* MHI M3 across a platform sleep, with the radio already off: enter tells the firmware the host suspends (WMI WoW enable until HTC
- * suspend completes) and moves MHI to M3; leave moves it back to M0 and sends the WoW wakeup indication. Queued, run by the wireless
- * worker at its next step (the waits pump its work). nw_wifi_m3_state: NW_M3_AWAKE, NW_M3_SUSPENDED, NW_M3_BUSY while a request waits
- * or runs, or a negative errno from the last attempt (the link is then awake). */
+/* MHI M3 across a platform sleep. 1 enters M3 with the radio already off, 0 leaves it: the firmware is told the host suspends
+ * (WMI WoW enable until HTC suspend completes), MHI moves to M3, and leave moves it back to M0 and sends the WoW wakeup indication.
+ * 2 enters the same power state with the station kept (WoW: keepalive, hardware filter, WMI WoW enable, interrupts off, MHI M3) and
+ * 3 leaves it (MHI M0, interrupts on, WoW wakeup indication, clear keepalive/filter). Queued, run by the wireless worker at its next
+ * step (the waits pump its work). nw_wifi_m3_state: NW_M3_AWAKE, NW_M3_SUSPENDED, NW_M3_BUSY while a request waits or runs, or a
+ * negative errno from the last attempt (the link is then awake). */
 #define NW_M3_AWAKE 0
 #define NW_M3_SUSPENDED 1
 #define NW_M3_BUSY 2
 int nw_wifi_m3_request(int enter);
 int nw_wifi_m3_state(void);
+/* IPv4 addresses (network byte order) and IPv6 addresses (16 bytes each) for WoW ARP/NS offload while a keep-association suspend
+ * is in effect. At most two IPv4 and sixteen IPv6 addresses are kept. */
+void nw_wifi_set_arp_addresses(const uint32_t *addrs, unsigned count);
+void nw_wifi_set_ipv6_addresses(const uint8_t *addrs, unsigned count);
+/* Optional WoW wake events armed for the station at the next keep-association suspend: bit 0 disconnect/BSS miss,
+ * bit 1 magic packet, bit 2 GTK rekey failure. Zero (default) arms only the protocol offloads. */
+#define NW_WIFI_WOW_EVENT_DISCONNECT (1u << 0)
+#define NW_WIFI_WOW_EVENT_MAGIC_PKT (1u << 1)
+#define NW_WIFI_WOW_EVENT_GTK_REKEY_FAILURE (1u << 2)
+#define NW_WIFI_WOW_EVENT_MASK (NW_WIFI_WOW_EVENT_DISCONNECT | NW_WIFI_WOW_EVENT_MAGIC_PKT | NW_WIFI_WOW_EVENT_GTK_REKEY_FAILURE)
+void nw_wifi_set_wow_events(uint32_t events);
+/* WoW keep-association features armed at the next suspend: bit 0 ARP/NS offload, bit 1 GTK rekey offload,
+ * bit 2 hardware data filter, bit 3 keepalive. Default leaves ARP/NS off (it crashes this firmware on entry). */
+#define NW_WIFI_WOW_FEATURE_ARP_NS (1u << 0)
+#define NW_WIFI_WOW_FEATURE_GTK_REKEY (1u << 1)
+#define NW_WIFI_WOW_FEATURE_HW_FILTER (1u << 2)
+#define NW_WIFI_WOW_FEATURE_KEEPALIVE (1u << 3)
+#define NW_WIFI_WOW_FEATURES_MASK (NW_WIFI_WOW_FEATURE_ARP_NS | NW_WIFI_WOW_FEATURE_GTK_REKEY | \
+                                   NW_WIFI_WOW_FEATURE_HW_FILTER | NW_WIFI_WOW_FEATURE_KEEPALIVE)
+#define NW_WIFI_WOW_FEATURES_DEFAULT (NW_WIFI_WOW_FEATURE_GTK_REKEY | NW_WIFI_WOW_FEATURE_HW_FILTER | NW_WIFI_WOW_FEATURE_KEEPALIVE)
+void nw_wifi_set_wow_features(uint32_t features);
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */

@@ -15,6 +15,7 @@ void nw_awdl_bridge_init(void);
 void nw_awdl_bridge_drain_scan_events(void);
 void nw_awdl_bridge_preempt_roc(unsigned reason);
 void nw_awdl_bridge_quiesce_p2p_device(unsigned reason);
+void nw_awdl_bridge_teardown_hwdp(void);
 void nw_awdl_bridge_step(void);
 unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum);
 int nw_awdl_bridge_pending(void);

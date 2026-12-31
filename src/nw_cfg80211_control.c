@@ -318,6 +318,16 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
   }
   case NW_CONTROL_SCAN: return common_error(scan(rdev, request));
   case NW_CONTROL_GET_BSS: return get_bss(rdev, request, reply);
+  case NW_CONTROL_SET_REKEY_DATA: {
+    const u8 *kck = span(request, NW_CONTROL_ATTR_KCK, 16);
+    const u8 *kek = span(request, NW_CONTROL_ATTR_KEK, 16);
+    const u8 *replay = span(request, NW_CONTROL_ATTR_REPLAY_CTR, 8);
+    if (!kck || !kek || !replay) return NW_CONTROL_INVALID;
+    if (!rdev->ops->set_rekey_data) return NW_CONTROL_UNSUPPORTED;
+    struct cfg80211_gtk_rekey_data data = { .kek = kek, .kck = kck, .replay_ctr = replay,
+      .kek_len = 16, .kck_len = 16 };
+    return common_error(rdev_set_rekey_data(rdev, primary, &data));
+  }
   case NW_CONTROL_AUTHENTICATE: {
     int result = authenticate(rdev, request);
     if (!result && observer.event) observer.event(NW_CONTROL_AUTHENTICATE, 0, request);

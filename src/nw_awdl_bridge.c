@@ -1610,6 +1610,42 @@ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
   awdl_notify_bt_coex(0);
 }
 
+/* Drop the AWDL hardware data-path vdev synchronously before the station
+ * interface is closed or the radio is stopped. ath12k_mac_stop/start clears
+ * ar->allocated_vdev_map; a later asynchronous HWDP teardown would then send
+ * peer/vdev delete commands whose firmware responses cannot find vdev_id 0
+ * and block the wireless worker on 3 s/5 s completion timeouts. */
+void nw_awdl_bridge_teardown_hwdp(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt) return;
+  const struct nw_awdl_hw_dp_ops *dp_ops = READ_ONCE(g_awdl_dp_ops);
+  void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
+
+  lx_shared_spin_lock(&g_awdl_lock);
+  bool active = rt->hwdp_active;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (!active) return;
+
+  if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
+
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (g_awdl_rt == rt) {
+    rt->proto.hwdp_5g_lock = false;
+    rt->hwdp_active = false;
+    rt->hwdp_freq_mhz = 0u;
+    rt->hwdp_bw_mhz = 0u;
+    memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (rt->hwdp_vht80) {
+    nw_awdl_proto_set_vht80(&rt->proto, false, false);
+    rt->hwdp_vht80 = false;
+  }
+  __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
+  rt->rx_filter_mode = -1;
+}
+
 /* Diagnostic: "awdl: <tag> st<subtype> len<frame>: tt:len ..." for the TLVs of an AWDL action frame, split over
  * log lines, to compare our PSF/MIF with Apple's. A '!' marks a TLV running past the frame. */
 static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen,
