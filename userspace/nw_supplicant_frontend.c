@@ -124,6 +124,9 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
   if (command(supplicant, text, 0)) goto fail;
+  /* The 2.12 SME copies the previous WPA protocol into association
+   * parameters even for NONE. SELECT_NETWORK can start association now. */
+  if (os_strcmp(key_mgmt, "NONE") == 0) supplicant->wpa_proto = 0;
   os_snprintf(text, sizeof(text), "SELECT_NETWORK %d", id);
   if (!command(supplicant, text, 0)) return 0;
 fail:

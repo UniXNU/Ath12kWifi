@@ -79,6 +79,7 @@ static size_t message3_length;
 static struct wpa_supplicant *supplicant;
 static int passed;
 static int open_network, wrong_password, scan_mode, scan_abort_join_mode;
+static int previous_proto;
 static int mixed_mode, wpa1_mode, sae_mode, transition_mode, wrong_sae, wrong_sae_local;
 /* WPA2/WPA3 transition AP, station given the daemon's pre-derived PMK (IO80211 cipher 6): PSK, never SAE. */
 static int transition_pmk;
@@ -558,7 +559,8 @@ static void *kernel(void *unused)
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_MFP, &mfp));
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_WPA_VERSIONS, &wpa_versions));
       if (open_network) {
-        assert(cipher == 0 && group_cipher == 0 && akm == 0 && mfp == 0 && wpa_versions == 0);
+        assert(cipher == 0 && group_cipher == 0 && akm == 0 && mfp == 0);
+        assert(wpa_versions == 0);
       } else if (mixed_mode) {
         assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_TKIP);
         assert(akm == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X && wpa_versions == 2);
@@ -617,7 +619,10 @@ static void *kernel(void *unused)
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
       if (!open_network) assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
-      if (!open_network) {
+      if (previous_proto) {
+        /* Match the zero-length attribute emitted by nw_mainline.c. */
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, NULL, 0));
+      } else if (!open_network) {
         if (wpa1_mode || transition_pmk) {
           /* Exercise 64-hex pre-derived PMK (IO80211 cipher=6 path). */
           u8 pmk[32];
@@ -758,7 +763,9 @@ int main(int argc, char **argv)
 {
   assert(argc == 3);
   const char *mode = argv[2];
-  open_network = !strcmp(mode, "open");
+  previous_proto = !strcmp(mode, "open-after-wpa") ? WPA_PROTO_WPA :
+                   !strcmp(mode, "open-after-rsn") ? WPA_PROTO_RSN : 0;
+  open_network = !strcmp(mode, "open") || previous_proto;
   wrong_password = !strcmp(mode, "wrong");
   scan_mode = !strcmp(mode, "scan");
   scan_abort_join_mode = !strcmp(mode, "scan-abort-join");
@@ -801,6 +808,9 @@ int main(int argc, char **argv)
   struct wpa_interface interface; os_memset(&interface, 0, sizeof(interface));
   interface.ifname = "en0"; interface.driver = "sheng"; interface.confname = argv[1];
   supplicant = wpa_supplicant_add_iface(global, &interface, NULL); assert(supplicant);
+  /* Model the protocol retained by the SME after leaving a protected
+   * network. The open association must carry zero WPA versions. */
+  if (previous_proto) supplicant->wpa_proto = previous_proto;
   eloop_register_timeout(0, 1000, check, NULL, NULL);
   eloop_register_timeout(12, 0, timeout, NULL, NULL);
   wpa_supplicant_run(global);
