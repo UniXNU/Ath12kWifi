@@ -58,6 +58,8 @@ modes = (
     "wpa2-marks",
     "wpa3-sae-marks",
     "open",
+    "open-after-wpa",
+    "open-after-rsn",
     "wrong",
     "wrong-sae",
     "wrong-sae-local",
