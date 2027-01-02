@@ -11,8 +11,7 @@
  	/* TODO: implement using idr kernel framework*/
  	for (i = 0; i < dp->num_bank_profiles; i++) {
  		if (dp->bank_profiles[i].is_configured &&
-@@ -388,14 +392,24 @@
- void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
+@@ -389,13 +393,23 @@ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
  {
 +	if (!dp)
 +		return;

@@ -1,8 +1,6 @@
 --- a/wmi.c
 +++ b/wmi.c
-@@ -7277,8 +7277,20 @@
- 	ath12k_dbg(ab, ATH12K_DBG_MGMT,
- 		   "event mgmt rx freq %d band %d snr %d, rate_idx %d\n",
+@@ -7279,6 +7279,18 @@
  		   status->freq, status->band, status->signal,
  		   status->rate_idx);
  
