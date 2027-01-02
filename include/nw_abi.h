@@ -71,7 +71,7 @@ enum {
 };
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
-  void (*scan_done)(void);
+  void (*scan_done)(int success);                    /* 1: scan completed, 0: failed, cancelled or timed out */
   void (*connect_done)(int result);                  /* NW_RES_* */
   void (*link_lost)(int reason);
   void (*rx)(const uint8_t *eth, size_t len);        /* a frame for the host network stack: Ethernet header and payload */
@@ -79,6 +79,7 @@ struct nw_wifi_events {
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
   void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional: with HW RX checksum status */
+  void (*scan_cache_updated)(void);                  /* optional: successful scan refreshed held BSS entries */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */

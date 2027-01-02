@@ -351,6 +351,10 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   struct net_device *dev = nw_cfg80211_primary();
   uint32_t value; size_t length;
   if (operation == NW_CONTROL_SCAN_DONE) {
+    const bool success = result == 0;
+    bool cache_updated = false;
+    if (dev) cache_updated = nw_cfg80211_scan_cache_updated(dev, success) != 0;
+    else nw_cfg80211_scan_cache_discard();
     if (dev) {
       scan_snapshot(dev);
       apply_country_from_scan(dev);
@@ -362,7 +366,10 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     promote_queued_scan_locked();
     sync_p2p_coex_locked();
     lx_shared_spin_unlock(&boundary_lock);
-    nw_wifi_stats.scans++; if (nw_events.scan_done) nw_events.scan_done(); return;
+    nw_wifi_stats.scans++;
+    if (nw_events.scan_done) nw_events.scan_done(success ? 1 : 0);
+    if (cache_updated && nw_events.scan_cache_updated) nw_events.scan_cache_updated();
+    return;
   }
   lx_shared_spin_lock(&boundary_lock);
   if (radio.pending || ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) {
@@ -434,11 +441,12 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_REPORT_RESULT:
     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SCAN_REQUEST) {
+      nw_cfg80211_scan_cache_discard();
       scan_waiting = false; active_scan_unscoped = false;
       if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
       promote_queued_scan_locked();
       sync_p2p_coex_locked();
-      lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(); return;
+      lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(0); return;
     }
     if (result) {
       join_waiting = false;
@@ -888,7 +896,10 @@ void nw_mainline_run(void) {
   }
   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
-  if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+  if (scan_ack) {
+    nw_cfg80211_scan_cache_discard();
+    if (nw_events.scan_done) nw_events.scan_done(0);
+  }
   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
   if (pending.operation) {
     u8 bytes[512]; struct nw_control_builder b;
