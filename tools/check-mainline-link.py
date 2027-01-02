@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Audit the exact production objects and their imports against an XNU kernel."""
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -24,6 +25,38 @@ def symbols(path):
         parts = line.split()
         if len(parts) >= 2 and len(parts[-2]) == 1: result.append((parts[-2], parts[-1]))
     return result
+
+@lru_cache(maxsize=None)
+def bindings(path):
+    # The default nm format prints both weak and strong Mach-O functions as T.
+    result = {}
+    lines = subprocess.check_output([nm, '-g', '-m', '--defined-only', str(path)], text=True)
+    for line in lines.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        name = fields[-1]
+        attributes = fields[2:-1]
+        if name in result:
+            result[name] = 'ambiguous'
+        elif attributes == ['external']:
+            result[name] = 'strong'
+        elif attributes == ['weak', 'external']:
+            result[name] = 'weak'
+        else:
+            result[name] = 'unknown'
+    return result
+
+
+def resolved_fallback(name, paths, kernel):
+    # Only accept one weak fallback paired with one strong provider. Verify
+    # the linked kernel exports a strong definition too.
+    if len(paths) != 2:
+        return False
+    kinds = {bindings(path).get(name) for path in paths}
+    return kinds == {'weak', 'strong'} and bindings(kernel).get(name) == 'strong'
+
+
 definitions, references = {}, {}
 for unit in report['objects']:
     path, source = Path(unit['path']), Path(unit['source'])
@@ -36,11 +69,14 @@ for unit in report['objects']:
     for kind, name in symbols(path):
         (references if kind == 'U' else definitions).setdefault(name, []).append(str(path))
 pending = sorted(set(references) - set(definitions))
-duplicates = {name: paths for name, paths in definitions.items() if len(paths) > 1}
+repeated = {name: paths for name, paths in definitions.items() if len(paths) > 1}
+overrides = {name: paths for name, paths in repeated.items() if resolved_fallback(name, paths, args.kernel)}
+duplicates = {name: paths for name, paths in repeated.items() if name not in overrides}
 kernel_symbols = {name for kind, name in symbols(args.kernel) if kind != 'U'}
 missing = sorted(set(pending) - kernel_symbols)
 result = {'passed': not missing and not duplicates, 'runtime': 'mainline',
     'objects': len(report['objects']), 'legacy_station_linked': False,
+    'resolved_weak_overrides': overrides,
     'imports': pending, 'imports_missing_from_xnu': missing, 'duplicate_definitions': duplicates,
     'build_report': str(args.build_report.resolve()), 'build_report_sha256': digest(args.build_report),
     'kernel': str(args.kernel.resolve()), 'kernel_sha256': digest(args.kernel), 'hardware_verified': False}
