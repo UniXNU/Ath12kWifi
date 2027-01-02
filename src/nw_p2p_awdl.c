@@ -599,12 +599,27 @@ bool nw_roc_can_tx_offchan_with_margin(const struct nw_roc_engine *roc, uint8_t 
 
 /* ---- Apple AWDL Vendor-Specific Action Frame TX Builder & RX Classifier ---- */
 
-int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count) {
+static bool awdl_all_zero(const uint8_t *p, size_t n) {
+  for (size_t i = 0u; i < n; ++i) {
+    if (p[i] != 0u) return false;
+  }
+  return true;
+}
+
+static int awdl_validate_tlvs_ex(const uint8_t *tlvs, size_t len,
+                                 uint16_t *out_count, size_t *out_valid_len) {
   if (len > 0u && !tlvs) return -EINVAL;
   size_t offset = 0u;
   uint16_t count = 0u;
 
   while (offset < len) {
+    /* Apple AWDL PSF/MIF frames commonly end with trailing 0x00 alignment padding
+     * (e.g. 2..8 zero bytes after the last TLV). Stop cleanly at a TLV boundary
+     * when every remaining byte in the frame is zero, while still rejecting any
+     * non-zero truncated TLV header or overflowing TLV length. */
+    if (tlvs[offset] == 0u && awdl_all_zero(tlvs + offset, len - offset)) {
+      break;
+    }
     if (len - offset < NW_AWDL_TLV_HDR_LEN) return -EINVAL;
     uint16_t tlv_len = read_le16(tlvs + offset + 1u);
     offset += NW_AWDL_TLV_HDR_LEN;
@@ -613,7 +628,12 @@ int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count) 
     count++;
   }
   if (out_count) *out_count = count;
+  if (out_valid_len) *out_valid_len = offset;
   return 0;
+}
+
+int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count) {
+  return awdl_validate_tlvs_ex(tlvs, len, out_count, NULL);
 }
 
 static bool awdl_subtype_valid(uint8_t subtype) {
@@ -822,8 +842,11 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
     return NW_MGMT_RX_MALFORMED;
 
   size_t tlv_len = len - NW_AWDL_MIN_ACTION_FRAME_LEN;
+  size_t valid_tlv_len = tlv_len;
   uint16_t tlv_count = 0u;
-  if (tlv_len > 0u && nw_awdl_validate_tlvs(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len, &tlv_count))
+  if (tlv_len > 0u &&
+      awdl_validate_tlvs_ex(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len,
+                            &tlv_count, &valid_tlv_len))
     return NW_MGMT_RX_MALFORMED;
 
   if (out_meta) {
@@ -840,7 +863,7 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
     out_meta->awdl_version = version;
     out_meta->awdl_subtype = subtype;
     out_meta->tlv_offset = NW_AWDL_MIN_ACTION_FRAME_LEN;
-    out_meta->tlv_len = (uint16_t)tlv_len;
+    out_meta->tlv_len = (uint16_t)valid_tlv_len;
     out_meta->tlv_count = tlv_count;
   }
 
@@ -929,6 +952,52 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
   }
   if (cls == NW_MGMT_RX_MALFORMED) {
     ring->stats.rx_malformed++;
+    if (frame && frame_has_apple_awdl_prefix(frame, len)) {
+      ring->stats.last_mal_seq++;
+      ring->stats.last_mal_len = (uint16_t)(len > 0xffffu ? 0xffffu : len);
+      ring->stats.last_mal_subtype = len > 30u ? frame[30u] : 0xffu;
+      if (len >= 16u) memcpy(ring->stats.last_mal_sa, frame + 10u, 6u);
+      else memset(ring->stats.last_mal_sa, 0, 6u);
+      memset(ring->stats.last_mal_tail, 0, sizeof(ring->stats.last_mal_tail));
+      size_t tn = len < 8u ? len : 8u;
+      if (tn > 0u) memcpy(ring->stats.last_mal_tail + (8u - tn), frame + (len - tn), tn);
+      ring->stats.last_mal_off = 0u;
+      ring->stats.last_mal_tlv_type = 0u;
+      ring->stats.last_mal_tlv_len = 0u;
+      if (len < NW_AWDL_MIN_ACTION_FRAME_LEN || len > NW_AWDL_MAX_FRAME_LEN) {
+        ring->stats.last_mal_reason = 1u;
+      } else if ((read_le16(frame) & NW_IEEE80211_FCTL_PROTECTED) != 0u) {
+        ring->stats.last_mal_reason = 2u;
+      } else if (!nw_p2p_mac_is_valid_unicast(frame + 10u) || mac_is_zero(frame + 4u)) {
+        ring->stats.last_mal_reason = 3u;
+      } else if (frame[29u] == 0u) {
+        ring->stats.last_mal_reason = 4u;
+      } else {
+        ring->stats.last_mal_reason = 5u;
+        const uint8_t *tlvs = frame + NW_AWDL_MIN_ACTION_FRAME_LEN;
+        size_t tlen = len - NW_AWDL_MIN_ACTION_FRAME_LEN;
+        size_t off = 0u;
+        while (off < tlen) {
+          if (tlen - off < NW_AWDL_TLV_HDR_LEN) {
+            ring->stats.last_mal_off = (uint16_t)off;
+            ring->stats.last_mal_tlv_type = tlvs[off];
+            ring->stats.last_mal_tlv_len = (uint16_t)(tlen - off);
+            ring->stats.last_mal_reason = 6u;
+            break;
+          }
+          uint8_t tt = tlvs[off];
+          uint16_t tl = read_le16(tlvs + off + 1u);
+          if ((size_t)tl > tlen - (off + NW_AWDL_TLV_HDR_LEN)) {
+            ring->stats.last_mal_off = (uint16_t)off;
+            ring->stats.last_mal_tlv_type = tt;
+            ring->stats.last_mal_tlv_len = tl;
+            ring->stats.last_mal_reason = 7u;
+            break;
+          }
+          off += NW_AWDL_TLV_HDR_LEN + (size_t)tl;
+        }
+      }
+    }
     return cls;
   }
 

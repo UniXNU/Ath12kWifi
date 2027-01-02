@@ -679,9 +679,19 @@ static void test_awdl_action_tx_rx(void) {
   bad[10] |= 0x01u;
   CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);
   bad[10] = cdesc.mac[0];
-  /* Truncated TLV trailing bytes (1 byte past valid TLVs) */
+  /* Truncated TLV trailing bytes (1 non-zero byte past valid TLVs) */
   bad[psf_len] = 0x15u;
   CHECK(nw_awdl_classify_rx_frame(bad, psf_len + 1u, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);
+  /* Truncated 0x00 header followed by non-zero length byte must still be rejected */
+  bad[psf_len] = 0x00u; bad[psf_len + 1u] = 0x05u;
+  CHECK(nw_awdl_classify_rx_frame(bad, psf_len + 2u, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);
+  /* Apple AWDL trailing zero-padding (1, 2, 3, 8 zero bytes) must be accepted and trimmed */
+  memset(bad + psf_len, 0, 8u);
+  for (size_t pad = 1u; pad <= 8u; ++pad) {
+    struct nw_awdl_rx_meta pad_meta;
+    CHECK(nw_awdl_classify_rx_frame(bad, psf_len + pad, 5745u, -50, 1u, &pad_meta) == NW_MGMT_RX_AWDL_PSF);
+    CHECK(pad_meta.tlv_len == sizeof(tlvs) && pad_meta.tlv_count == 2u);
+  }
   /* Overflowing TLV length (0xFFFF) */
   bad[41] = 0xffu; bad[42] = 0xffu;
   CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);

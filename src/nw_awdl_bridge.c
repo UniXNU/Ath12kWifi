@@ -37,6 +37,8 @@
 #define NW_AWDL_MIN_READY_SLOT_MS     16u
 #define NW_AWDL_TX_MIN_REMAIN_MS      14u
 #define NW_AWDL_ROC_SW_GRACE_MS       150u
+#define NW_AWDL_PRELAUNCH_MIN_MS      16u
+#define NW_AWDL_PRELAUNCH_MAX_MS      42u
 /* Home-channel time between two AWDL ROCs while en0 is associated:
  *   - Pure idle en0 (!sta_active) or active discovery boost (first 3 s after enable /
  *     changed service TLVs) or pending TX: 56 ms (peers > 0) / 192 ms (peers == 0) so
@@ -63,6 +65,14 @@
 #define NW_AWDL_TX_INFLIGHT_CAP       3u
 #define NW_AWDL_TX_INFLIGHT_BURST_CAP 12u
 #define NW_AWDL_TX_INFLIGHT_STALE_US  80000ULL
+/* HWDP on-demand coexistence timers (dp_mode=4):
+ * Same-channel / 2.4 GHz DBS keeps an 8 s hold; distinct 5 GHz channels (e.g. DFS ch 60 + AWDL ch 149)
+ * use a tight 1.5 s idle hold and a 350 ms en0 beacon-breath every 2.2 s so WCN7850 single-5G-MAC
+ * HWDP delivers 150-420 Mbps AirDrop without starving en0 into BEACON_MISS. */
+#define NW_AWDL_HWDP_COEX_HOLD_MS          8000ULL
+#define NW_AWDL_HWDP_CROSS5G_HOLD_MS       1500ULL
+#define NW_AWDL_HWDP_CROSS5G_BURST_MS      2200ULL
+#define NW_AWDL_HWDP_CROSS5G_BREATH_MS      350ULL
 
 /* 运行期热调 WMI_OFFCHAN_DATA_TX_SEND_CMDID WMI_TAG_TX_SEND_PARAMS（默认 0 关闭）。 */
 static uint32_t g_awdl_txp_dw0;
@@ -84,7 +94,7 @@ int nw_awdl_get_offchan_tx_params(uint32_t *dw0, uint32_t *dw1) {
 
 static const struct nw_awdl_hw_dp_ops *g_awdl_dp_ops;
 static void *g_awdl_dp_ctx;
-static uint32_t g_awdl_dp_mode = 1u;
+static uint32_t g_awdl_dp_mode = 4u;
 static struct {
   uint32_t vdev_active;
   uint32_t vdev_freq_mhz;
@@ -249,6 +259,7 @@ struct nw_awdl_runtime {
   struct nw_awdl_rx_dedup rx_dedup[NW_AWDL_DATA_RX_DEDUP_SLOTS];
   uint8_t rx_dedup_next;
   uint32_t ua_last_roc_n, ua_last_roc_sum, ua_last_txl_n, ua_last_txl_sum;
+  uint32_t roc_lat_ema_ms;
   /* Submit times (us) of frames awaiting their WMI completion, oldest first; the oldest is dropped when full. */
   uint64_t txq_us[16];
   uint8_t txq_head, txq_count;
@@ -263,6 +274,9 @@ struct nw_awdl_runtime {
   bool sta_hold;
   uint64_t sta_scan_hold_until_ms;
   uint8_t rx_tlv_logs;
+  uint8_t rx_self_logs;
+  uint32_t rx_self_echo;
+  uint32_t last_mal_logged_seq;
   uint64_t rx_tlv_log_ms;
   uint64_t tx_tlv_log_ms[2];
   uint64_t mon_vdev_check_ms;
@@ -283,6 +297,8 @@ struct nw_awdl_runtime {
   uint8_t hwdp_bw_mhz;
   uint64_t hwdp_last_switch_ms;
   uint64_t hwdp_coex_hold_until_ms;
+  uint64_t hwdp_coex_on_since_ms;
+  uint64_t hwdp_coex_breath_until_ms;
   uint64_t hwdp_xfer_start_ms;
   uint64_t hwdp_xfer_pause_until_ms;
   uint64_t last_mgmt_rx_ms;
@@ -302,6 +318,25 @@ struct nw_awdl_runtime {
   uint8_t decap_scratch[NW_AWDL_MAX_ETH_FRAME];
   uint8_t rx_deliver_scratch[NW_AWDL_MAX_ETH_FRAME];
 };
+
+static bool awdl_is_cross_5g_freq(uint32_t home_freq_mhz, uint32_t dp_freq_mhz) {
+  if (home_freq_mhz < 5180u || dp_freq_mhz < 5180u) return false;
+  if (home_freq_mhz == dp_freq_mhz) return false;
+  if (dp_freq_mhz >= 5745u && dp_freq_mhz <= 5805u &&
+      home_freq_mhz >= 5745u && home_freq_mhz <= 5805u) return false;
+  if (dp_freq_mhz >= 5180u && dp_freq_mhz <= 5240u &&
+      home_freq_mhz >= 5180u && home_freq_mhz <= 5240u) return false;
+  return true;
+}
+
+static uint64_t awdl_hwdp_coex_hold_ms_locked(const struct nw_awdl_runtime *rt) {
+  if (rt && rt->last_home_freq_mhz >= 5180u) {
+    uint32_t dp_freq = (rt->hwdp_active && rt->hwdp_freq_mhz >= 5180u) ? rt->hwdp_freq_mhz : 5745u;
+    if (awdl_is_cross_5g_freq(rt->last_home_freq_mhz, dp_freq))
+      return NW_AWDL_HWDP_CROSS5G_HOLD_MS;
+  }
+  return NW_AWDL_HWDP_COEX_HOLD_MS;
+}
 
 struct nw_awdl_config_req {
   bool enable;
@@ -617,6 +652,14 @@ static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *de
   return 0;
 }
 
+static uint32_t awdl_prelaunch_lead_ms(const struct nw_awdl_runtime *rt) {
+  if (!rt) return 0u;
+  uint32_t ema = rt->roc_lat_ema_ms;
+  if (ema < NW_AWDL_PRELAUNCH_MIN_MS) return 0u;
+  if (ema > NW_AWDL_PRELAUNCH_MAX_MS) return NW_AWDL_PRELAUNCH_MAX_MS;
+  return ema;
+}
+
 static void awdl_hw_on_roc_ready(void *ctx, uint64_t cookie, uint32_t freq_mhz, uint32_t dwell_ms) {
   (void)cookie;
   struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
@@ -628,20 +671,23 @@ static void awdl_hw_on_roc_ready(void *ctx, uint64_t cookie, uint32_t freq_mhz, 
     rt->ua.roc_lat_n++;
     rt->ua.roc_lat_sum_ms += lat;
     if (lat > rt->ua.roc_lat_max_ms) rt->ua.roc_lat_max_ms = lat;
+    if (lat <= 120u) {
+      rt->roc_lat_ema_ms = (rt->roc_lat_ema_ms == 0u)
+                         ? lat
+                         : (rt->roc_lat_ema_ms * 3u + lat + 2u) / 4u;
+    }
   }
   if (freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) rt->roc_ch6++;
   else if (freq_mhz == NW_AWDL_SOCIAL_CH_44_MHZ) rt->roc_ch44++;
   else if (freq_mhz == NW_AWDL_SOCIAL_CH_149_MHZ) rt->roc_ch149++;
   rt->hw_roc_ready = true;
   rt->hw_roc_start_ms = ready_ms;
-  /* Cap remaining dwell strictly to mac80211's cur_roc window AND the current 64 TU slot
-   * boundary (for isolated slots) so slow channel switches never overrun into slot + 1. */
+  /* Both WCN7850 firmware burst_duration and mac80211's hw_roc_start_time begin at
+   * WMI_SCAN_EVENT_FOREIGN_CHAN (ready_ms), NOT at rdev_remain_on_channel submit time;
+   * do not subtract switch latency from dwell_ms (which collapsed 36 ms sta_active probes
+   * to 0 ms on 38 ms DFS->ch149 switches). Still strictly cap to hw_roc_slot_end_ms so
+   * isolated 64 TU slots never overrun into slot + 1. */
   uint32_t eff_dwell = dwell_ms > 0u ? dwell_ms : rt->hw_roc_dwell_ms;
-  if (rt->hw_roc_req_ms != 0u && rt->hw_roc_req_dwell_ms > 0u) {
-    uint64_t req_end = rt->hw_roc_req_ms + (uint64_t)rt->hw_roc_req_dwell_ms;
-    uint32_t req_rem = (ready_ms < req_end) ? (uint32_t)(req_end - ready_ms) : 0u;
-    if (req_rem < eff_dwell) eff_dwell = req_rem;
-  }
   if (rt->hw_roc_slot_end_ms != 0u) {
     uint32_t slot_rem = (ready_ms < rt->hw_roc_slot_end_ms)
                         ? (uint32_t)(rt->hw_roc_slot_end_ms - ready_ms) : 0u;
@@ -961,8 +1007,10 @@ int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz) {
     if (act == 0u) {
       uint16_t ssc = (uint16_t)frame[31] | ((uint16_t)frame[32] << 8);
       ev->ssn = (uint16_t)(ssc >> 4);
-      if (rt->hwdp_coex_hold_until_ms < ev->received_ms + 4000u)
-        rt->hwdp_coex_hold_until_ms = ev->received_ms + 4000u;
+      uint64_t ba_hold = awdl_hwdp_coex_hold_ms_locked(rt);
+      if (ba_hold > 4000ULL) ba_hold = 4000ULL;
+      if (rt->hwdp_coex_hold_until_ms < ev->received_ms + ba_hold)
+        rt->hwdp_coex_hold_until_ms = ev->received_ms + ba_hold;
     }
     memcpy(ev->sa, frame + 10u, 6u);
     memcpy(ev->bssid, frame + 16u, 6u);
@@ -1217,7 +1265,7 @@ static void awdl_rx_enqueue_eth_locked(struct nw_awdl_runtime *rt, const uint8_t
     if (awdl_is_xfer_trigger_eth(eth, eth_len)) {
       uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
       if (rt->hwdp_active || dp_mode_now == 4u) {
-        rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
+        rt->hwdp_coex_hold_until_ms = now_ms + awdl_hwdp_coex_hold_ms_locked(rt);
       }
     }
   }
@@ -1969,6 +2017,14 @@ void nw_awdl_bridge_step(void) {
     is_self = (memcmp(meta.sa, rt->proto.self_mac, 6u) == 0);
     if (!is_self) {
       rt->last_mgmt_rx_ms = now_ms;
+    } else {
+      rt->rx_self_echo++;
+      if (rt->rx_self_logs < 4u) {
+        rt->rx_self_logs++;
+        lx_log(6, "awdl: rx self st=%u len=%u freq=%u seq=%u",
+               (unsigned)meta.awdl_subtype, (unsigned)flen,
+               (unsigned)meta.freq_mhz, (unsigned)meta.seq_num);
+      }
     }
     if (!is_self && (rt->rx_tlv_logs < 8u || now_ms - rt->rx_tlv_log_ms >= NW_AWDL_DIAG_INTERVAL_MS)) {
       if (rt->rx_tlv_logs < 8u) rt->rx_tlv_logs++;
@@ -1987,8 +2043,10 @@ void nw_awdl_bridge_step(void) {
       ameta.subtype = meta.awdl_subtype;
       ameta.freq_mhz = meta.freq_mhz;
       ameta.rx_ts_us = meta.rx_ts_us;
+      size_t valid_flen = (size_t)meta.tlv_offset + (size_t)meta.tlv_len;
+      if (valid_flen < NW_AWDL_MIN_ACTION_FRAME_LEN || valid_flen > flen) valid_flen = flen;
       action_rx_cb(&ameta, rt->action_scratch + NW_IEEE80211_HDR_LEN,
-                   flen - NW_IEEE80211_HDR_LEN);
+                   valid_flen - NW_IEEE80211_HDR_LEN);
     }
   }
 
@@ -2025,6 +2083,7 @@ void nw_awdl_bridge_step(void) {
   char live_cc[2] = { 'X', 'X' };
   uint32_t slot_freq = 0;
   uint32_t next_slot_freq = 0;
+  uint32_t next2_slot_freq = 0;
   uint32_t af_head_freq = 0;
   uint32_t slot_dwell_ms = NW_AWDL_MIN_ROC_DWELL;
   uint32_t slot_rem_ms = 0;
@@ -2041,6 +2100,9 @@ void nw_awdl_bridge_step(void) {
   uint32_t d_tx_psf = 0u, d_rx_psf = 0u, d_tx_mif = 0u, d_rx_mif = 0u;
   uint32_t d_tx_data = 0u, d_rx_data = 0u;
   uint32_t d_mgmt_tot = 0u, d_mgmt_act = 0u, d_mgmt_apl = 0u;
+  struct nw_awdl_rx_stats d_rxm;
+  uint32_t d_rx_self = 0u;
+  memset(&d_rxm, 0, sizeof(d_rxm));
   uint32_t d_tx_cok = 0u, d_tx_cerr = 0u;
   uint32_t d_sp_aw = 0u, d_sp_td = 0u, d_sp_nc = 0u, d_sp_c4 = 0u, d_sp_c1 = 0u, d_sp_our = 0u;
   uint32_t d_rs = 0u, d_rs_sup = 0u, d_pexp = 0u;
@@ -2083,6 +2145,7 @@ void nw_awdl_bridge_step(void) {
   cur_slot = nw_awdl_proto_slot_at(&rt->proto, step_slot_us);
   slot_freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, cur_slot, now_ms);
   next_slot_freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, (uint8_t)((cur_slot + 1u) % NW_AWDL_CHANSEQ_LEN), now_ms);
+  next2_slot_freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, (uint8_t)((cur_slot + 2u) % NW_AWDL_CHANSEQ_LEN), now_ms);
   slot_rem_ms = nw_awdl_proto_slot_remaining_ms(&rt->proto, step_slot_us);
   slot_dwell_ms = nw_awdl_proto_consecutive_slot_dwell_ms(&rt->proto, now_ms);
   idle_ch2 = rt->proto.idle_chanseq[2];
@@ -2152,6 +2215,8 @@ void nw_awdl_bridge_step(void) {
     d_mgmt_tot = rt->mgmt_rx.stats.rx_mgmt_total;
     d_mgmt_act = rt->mgmt_rx.stats.rx_mgmt_action;
     d_mgmt_apl = rt->mgmt_rx.stats.rx_apple_vendor;
+    d_rxm = rt->mgmt_rx.stats;
+    d_rx_self = rt->rx_self_echo;
     d_tx_cok = rt->tx_compl_ok;
     d_tx_cerr = rt->tx_compl_err;
     d_sp_aw = rt->proto.stats.last_rx_aw_seq;
@@ -2230,6 +2295,22 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u du=%u/%u/%u e%u",
            m[20], m[21], m[22], m[25], m[26], m[27], m[17], m[18], m[19], m[29]);
     lx_log(6, "awdl: md4 ri=%u/%u raw=%u dec=%u fc=%04x", m[32], m[33], m[34], m[35], m[28]);
+    lx_log(6, "awdl: rxm ps=%u mi=%u act=%u enq=%u mal=%u dup=%u ign=%u full=%u self=%u",
+           d_rxm.rx_psf, d_rxm.rx_mif, d_rxm.rx_action, d_rxm.rx_enqueued,
+           d_rxm.rx_malformed, d_rxm.rx_dedup_dropped, d_rxm.rx_ignored,
+           d_rxm.rx_dropped_full, d_rx_self);
+    if (d_rxm.last_mal_seq != 0u && d_rxm.last_mal_seq != rt->last_mal_logged_seq) {
+      rt->last_mal_logged_seq = d_rxm.last_mal_seq;
+      lx_log(6, "awdl: mal#%u r=%u st=%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x off=%u t=%02x l=%u tail=%02x%02x%02x%02x%02x%02x%02x%02x",
+             d_rxm.last_mal_seq, (unsigned)d_rxm.last_mal_reason, (unsigned)d_rxm.last_mal_subtype,
+             (unsigned)d_rxm.last_mal_len,
+             d_rxm.last_mal_sa[0], d_rxm.last_mal_sa[1], d_rxm.last_mal_sa[2],
+             d_rxm.last_mal_sa[3], d_rxm.last_mal_sa[4], d_rxm.last_mal_sa[5],
+             (unsigned)d_rxm.last_mal_off, (unsigned)d_rxm.last_mal_tlv_type,
+             (unsigned)d_rxm.last_mal_tlv_len,
+             d_rxm.last_mal_tail[0], d_rxm.last_mal_tail[1], d_rxm.last_mal_tail[2], d_rxm.last_mal_tail[3],
+             d_rxm.last_mal_tail[4], d_rxm.last_mal_tail[5], d_rxm.last_mal_tail[6], d_rxm.last_mal_tail[7]);
+    }
     lx_log(6, "awdl: sp aw=%u td=%u nc=%u c4=%u c1=%u our=%u rs=%u/%u ex=%u",
            d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
     /* rxd self/group/other, txd unicast/group/unicast-with-peer-on-channel, completions ok/discard/noack/other
@@ -2279,16 +2360,35 @@ void nw_awdl_bridge_step(void) {
   void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
   uint32_t dp_mode = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
   bool hwdp_coex_active = false;
+  bool in_coex_breath = false;
+  bool cross_5g_coex = false;
   if (dp_mode == 4u && coex.connected) {
+    uint32_t est_dp_freq = (rt->hwdp_active && rt->hwdp_freq_mhz >= 5180u) ? rt->hwdp_freq_mhz
+                         : ((slot_freq >= 5180u) ? slot_freq : 5745u);
+    cross_5g_coex = awdl_is_cross_5g_freq(coex.home_freq_mhz, est_dp_freq);
+    uint64_t hold_ms = cross_5g_coex ? NW_AWDL_HWDP_CROSS5G_HOLD_MS : NW_AWDL_HWDP_COEX_HOLD_MS;
     lx_shared_spin_lock(&g_awdl_lock);
-    if (rt->proto.xfer_lock_until_ms > now_ms) {
-      rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
+    if (cross_5g_coex && rt->hwdp_active && rt->hwdp_coex_on_since_ms != 0u &&
+        now_ms >= rt->hwdp_coex_on_since_ms &&
+        (now_ms - rt->hwdp_coex_on_since_ms) >= NW_AWDL_HWDP_CROSS5G_BURST_MS) {
+      rt->hwdp_coex_breath_until_ms = now_ms + NW_AWDL_HWDP_CROSS5G_BREATH_MS;
+      if (drained_rx > 0u || rt->tx_count > 0u || rt->proto.xfer_lock_until_ms > now_ms) {
+        uint64_t resume_hold = rt->hwdp_coex_breath_until_ms + NW_AWDL_HWDP_CROSS5G_HOLD_MS;
+        if (rt->hwdp_coex_hold_until_ms < resume_hold)
+          rt->hwdp_coex_hold_until_ms = resume_hold;
+      }
     }
-    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);
+    in_coex_breath = (now_ms < rt->hwdp_coex_breath_until_ms);
+    if (!in_coex_breath && rt->proto.xfer_lock_until_ms > now_ms) {
+      if (rt->hwdp_coex_hold_until_ms < now_ms + hold_ms)
+        rt->hwdp_coex_hold_until_ms = now_ms + hold_ms;
+    }
+    hwdp_coex_active = !in_coex_breath && (now_ms < rt->hwdp_coex_hold_until_ms);
     lx_shared_spin_unlock(&g_awdl_lock);
   }
-  /* STA+AWDL 共存模式（dp_mode=4）：仅在真实单播会话期间按需拉起硬件数据面，静默 8 秒后自动释放 vdev，
-   * 既保证 AirDrop 发现/传输瞬时满血，又避免空闲或后台控制包触发异频 MCC 拖垮 en0。 */
+  /* STA+AWDL coexistence mode (dp_mode=4): bring up the hardware datapath on demand
+   * during active unicast sessions and tear it down after idle timeout; on distinct 5 GHz
+   * channels, pause for a 350 ms beacon-breath every 2.2 s so en0 does not drop AP beacons. */
   bool hwdp_coex_ok = (dp_mode == 4u) && proto_enabled &&
                       coex.radio_enabled && !coex.sleeping && coex.connected &&
                       !sta_busy_any && hwdp_coex_active;
@@ -2384,7 +2484,7 @@ void nw_awdl_bridge_step(void) {
         if (!xfer_locked_now) rt->hwdp_xfer_start_ms = now_ms;
         rt->proto.xfer_lock_until_ms = now_ms + 2500ULL;
         if (dp_mode == 4u && coex.connected) {
-          rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
+          rt->hwdp_coex_hold_until_ms = now_ms + awdl_hwdp_coex_hold_ms_locked(rt);
         }
       }
     }
@@ -2411,6 +2511,9 @@ void nw_awdl_bridge_step(void) {
         rt->hwdp_last_switch_ms = now_ms;
       }
       lx_shared_spin_lock(&g_awdl_lock);
+      if (!rt->hwdp_active) {
+        rt->hwdp_coex_on_since_ms = now_ms;
+      }
       rt->hwdp_active = true;
       rt->hwdp_freq_mhz = dp_freq;
       rt->hwdp_bw_mhz = dp_bw;
@@ -2635,7 +2738,7 @@ void nw_awdl_bridge_step(void) {
             rt->proto.xfer_lock_until_ms = rearm_ms + 2500ULL;
           }
           if (dp_mode == 4u && coex.connected) {
-            rt->hwdp_coex_hold_until_ms = rearm_ms + 8000ULL;
+            rt->hwdp_coex_hold_until_ms = rearm_ms + awdl_hwdp_coex_hold_ms_locked(rt);
           }
         }
         uint32_t rem_scan = rt->tx_count < 64u ? rt->tx_count : 64u;
@@ -2664,6 +2767,7 @@ void nw_awdl_bridge_step(void) {
     if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
     lx_shared_spin_lock(&g_awdl_lock);
     rt->hwdp_active = false;
+    rt->hwdp_coex_on_since_ms = 0u;
     rt->hwdp_freq_mhz = 0u;
     rt->hwdp_bw_mhz = 0u;
     memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
@@ -2681,8 +2785,9 @@ void nw_awdl_bridge_step(void) {
   bool roc_ready = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
   bool on_awdl_channel = roc_ready && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
   bool monvdev_cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
-  int want_rx_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
-                   : roc_ready ? ((peer_count > 0u && on_awdl_channel) ? 2 : 1)
+  bool want_data_rx = peer_count > 0u || escalated;
+  int want_rx_mode = awdl_only ? (want_data_rx ? 2 : 1)
+                   : roc_ready ? ((want_data_rx && on_awdl_channel) ? 2 : 1)
                    : (monvdev_cont ? 1 : 0);
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
@@ -2749,6 +2854,12 @@ void nw_awdl_bridge_step(void) {
    *    for P2P_DEVICE even when slot_freq == coex.home_freq_mhz, because mac80211
    *    always forces need_offchan=true for NL80211_IFTYPE_P2P_DEVICE and ath12k
    *    stamps WMI chanfreq from ar->scan.roc_freq). */
+  if (in_coex_breath) {
+    if (roc && roc->state != NW_ROC_IDLE) {
+      nw_awdl_bridge_preempt_roc(NW_ROC_END_CANCELLED);
+    }
+    return;
+  }
   if (!nw_p2p_sta_coex_allows_roc(&coex)) {
     if (roc && roc->state != NW_ROC_IDLE) {
       nw_awdl_bridge_preempt_roc(NW_ROC_END_PREEMPT_SCAN);
@@ -2774,22 +2885,37 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, awdl_only ? "awdl: roc resumed, awdl-only mode" : "awdl: roc resumed, en0 associated");
   }
 
-  uint32_t target_freq = slot_freq;
+  /* Pre-launch off-channel ROC ahead of an upcoming AWDL slot by measured switch latency
+   * (roc_lat_ema_ms, e.g. ~37 ms on WCN7850 DFS->ch149) so WMI_SCAN_EVENT_FOREIGN_CHAN lands
+   * at slot start (covering quarters 0..3 instead of arriving at +40 ms and cancelling late). */
+  uint32_t pre_lead_ms = awdl_prelaunch_lead_ms(rt);
+  bool pre_launch = (slot_freq == 0u && next_slot_freq != 0u && af_head_freq == 0u &&
+                     coex.connected && coex.home_freq_mhz != 0u &&
+                     next_slot_freq != coex.home_freq_mhz &&
+                     pre_lead_ms > 0u && slot_rem_ms <= pre_lead_ms);
+  uint32_t eff_slot_freq = pre_launch ? next_slot_freq : slot_freq;
+  uint32_t eff_next_freq = pre_launch ? next2_slot_freq : next_slot_freq;
+  uint8_t eff_cur_slot = pre_launch ? (uint8_t)((cur_slot + 1u) % NW_AWDL_CHANSEQ_LEN) : cur_slot;
+  uint32_t eff_slot_rem = pre_launch ? (uint32_t)(NW_AWDL_SLOT_US / 1000u) : slot_rem_ms;
+  uint32_t eff_slot_dwell = pre_launch ? eff_slot_rem : slot_dwell_ms;
+
+  uint32_t target_freq = eff_slot_freq;
   uint8_t max_coalesce_slots = 1u;
-  if (slot_freq != 0u) {
-    if (!coex.connected || (coex.home_freq_mhz != 0u && slot_freq == coex.home_freq_mhz)) {
+  if (eff_slot_freq != 0u) {
+    if (!coex.connected || (coex.home_freq_mhz != 0u && eff_slot_freq == coex.home_freq_mhz)) {
       max_coalesce_slots = 8u;
     } else if ((escalated || has_tx_data) &&
-               !coex.sta_active && !coex.high_throughput && !coex.bulk_throughput) {
+               !coex.high_throughput && !coex.bulk_throughput) {
       max_coalesce_slots = 2u;
     }
   }
-  uint32_t multi_dwell_ms = (slot_freq != 0u)
-                          ? nw_awdl_proto_multi_slot_dwell_ms(&rt->proto, now_ms, max_coalesce_slots)
-                          : slot_dwell_ms;
-  uint32_t target_dwell = (max_coalesce_slots > 1u && multi_dwell_ms > slot_rem_ms)
+  uint64_t dwell_ref_ms = pre_launch ? (now_ms + (uint64_t)slot_rem_ms + 1u) : now_ms;
+  uint32_t multi_dwell_ms = (eff_slot_freq != 0u)
+                          ? nw_awdl_proto_multi_slot_dwell_ms(&rt->proto, dwell_ref_ms, max_coalesce_slots)
+                          : eff_slot_dwell;
+  uint32_t target_dwell = (max_coalesce_slots > 1u && multi_dwell_ms > eff_slot_rem)
                         ? multi_dwell_ms
-                        : slot_dwell_ms;
+                        : eff_slot_dwell;
   if (target_freq == 0u && af_head_freq != 0u) {
     target_freq = af_head_freq;
     target_dwell = NW_AWDL_MIN_ROC_DWELL;
@@ -2821,7 +2947,7 @@ void nw_awdl_bridge_step(void) {
                                target_freq != coex.home_freq_mhz);
         bool offchan_sta = coex.connected && coex.home_freq_mhz != 0u && target_freq != coex.home_freq_mhz;
         bool sta_protect = offchan_sta && sta_busy && !has_tx_data && peer_count > 0u;
-        bool skip_redundant_slot0 = sta_protect && slot_freq == target_freq && cur_slot == 0u &&
+        bool skip_redundant_slot0 = sta_protect && eff_slot_freq == target_freq && eff_cur_slot == 0u &&
                                     idle_ch2 == nw_awdl_freq_to_chan(target_freq);
         bool ch6_throttled_now = offchan_sta && !has_tx_data && !discovery_boost &&
                                  sta_busy &&
@@ -2839,35 +2965,36 @@ void nw_awdl_bridge_step(void) {
                            rt->last_offchan_roc_end_ms != 0u &&
                            req_now_ms >= rt->last_offchan_roc_end_ms &&
                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
-        bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
-        bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
+        bool isolated_slot = (eff_slot_freq != 0u && target_freq == eff_slot_freq && eff_next_freq != target_freq);
+        bool skip_late_slot = !pre_launch && isolated_slot && !idle_discovery && eff_slot_rem < NW_AWDL_MIN_LAUNCH_SLOT_MS;
         if (gap_blocked) {
           rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
         } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
           uint32_t req_dwell = target_dwell;
-          bool coalesced_multi = (max_coalesce_slots > 1u && multi_dwell_ms > slot_rem_ms &&
-                                  slot_freq != 0u && target_freq == slot_freq && !idle_discovery &&
+          bool coalesced_multi = (max_coalesce_slots > 1u && multi_dwell_ms > eff_slot_rem &&
+                                  eff_slot_freq != 0u && target_freq == eff_slot_freq && !idle_discovery &&
                                   !(offchan_sta && !has_tx_data && sta_busy));
           if (idle_discovery && !sta_busy &&
               req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
             req_dwell = NW_AWDL_IDLE_DISCOVERY_DWELL;
           } else if (offchan_sta && !has_tx_data && sta_busy) {
-            if (isolated_slot && slot_rem_ms < req_dwell) req_dwell = slot_rem_ms;
+            if (isolated_slot && eff_slot_rem < req_dwell) req_dwell = eff_slot_rem;
             if (req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;
           } else if (coalesced_multi) {
             req_dwell = multi_dwell_ms;
           } else if (isolated_slot) {
             /* Strictly bound isolated 64 TU slot ROC to remaining slot time (no slot + 1 overrun). */
-            req_dwell = slot_rem_ms;
-          } else if (slot_freq != 0u && next_slot_freq == target_freq) {
+            req_dwell = eff_slot_rem;
+          } else if (eff_slot_freq != 0u && eff_next_freq == target_freq) {
             /* Consecutive same-channel slots: keep enough headroom for channel-switch latency + coalesce. */
             if (req_dwell < NW_AWDL_CONSEC_MIN_ROC_DWELL) req_dwell = NW_AWDL_CONSEC_MIN_ROC_DWELL;
           } else if (req_dwell < NW_AWDL_MIN_ROC_DWELL) {
             req_dwell = NW_AWDL_MIN_ROC_DWELL;
           }
           if (req_dwell < NW_ROC_MIN_DWELL_MS) req_dwell = NW_ROC_MIN_DWELL_MS;
-          rt->hw_roc_slot_end_ms = coalesced_multi ? (req_now_ms + (uint64_t)multi_dwell_ms)
-                                 : ((isolated_slot && !idle_discovery) ? (req_now_ms + (uint64_t)slot_rem_ms) : 0u);
+          uint64_t slot_base_ms = pre_launch ? (req_now_ms + (uint64_t)slot_rem_ms) : req_now_ms;
+          rt->hw_roc_slot_end_ms = coalesced_multi ? (slot_base_ms + (uint64_t)multi_dwell_ms)
+                                 : ((isolated_slot && !idle_discovery) ? (slot_base_ms + (uint64_t)eff_slot_rem) : 0u);
           rt->offchan_gap_until_ms = 0u;
           uint64_t cookie = 0;
           if (nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex,
@@ -2885,8 +3012,8 @@ void nw_awdl_bridge_step(void) {
             if (rt->p2p_started && rt->rx_filter_mode < 0) {
               bool roc_ready_now = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
               bool roc_offchan = roc_ready_now && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
-              int sync_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
-                            : roc_ready_now ? ((peer_count > 0u && roc_offchan) ? 2 : 1)
+              int sync_mode = awdl_only ? (want_data_rx ? 2 : 1)
+                            : roc_ready_now ? ((want_data_rx && roc_offchan) ? 2 : 1)
                             : (monvdev_cont ? 1 : 0);
               awdl_hw_set_rx_filter(rt, sync_mode);
             }
@@ -2901,9 +3028,30 @@ void nw_awdl_bridge_step(void) {
 
     if (can_tx_now && rt->p2p_started) {
       uint64_t tx_now_us = lx_now_ns() / 1000ULL;
+      uint64_t tx_now_ms2 = tx_now_us / 1000ULL;
+      uint32_t tx_slot_freq = slot_freq;
+      if (pre_launch) {
+        lx_shared_spin_lock(&g_awdl_lock);
+        uint8_t tslot = nw_awdl_proto_slot_at(&rt->proto, tx_now_us);
+        tx_slot_freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, tslot, tx_now_ms2);
+        if (tx_slot_freq != 0u && rt->proto.enabled && rt->proto.sync_enabled) {
+          if (rt->proto.last_psf_ms == 0u ||
+              tx_now_ms2 - rt->proto.last_psf_ms >= NW_AWDL_PSF_PERIOD_MS) {
+            send_psf = true;
+          }
+          uint32_t mif_period = (is_master || escalated) ? NW_AWDL_MIF_PERIOD_MS : NW_AWDL_SLAVE_MIF_PERIOD_MS;
+          if (rt->proto.last_mif_ms == 0u ||
+              tx_now_ms2 - rt->proto.last_mif_ms >= mif_period ||
+              (peer_count > 0u && tslot != rt->last_mif_slot &&
+               tx_now_ms2 - rt->proto.last_mif_ms >= NW_AWDL_MIF_PERIOD_MS)) {
+            send_mif = true;
+          }
+        }
+        lx_shared_spin_unlock(&g_awdl_lock);
+      }
       bool transmitted_any = false;
       /* Emit PSF / MIF Action frames as due on scheduled AW slots. */
-      if (slot_freq != 0u && target_freq == slot_freq) {
+      if (tx_slot_freq != 0u && target_freq == tx_slot_freq) {
         if (send_psf && awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) {
           size_t alen = 0;
           lx_shared_spin_lock(&g_awdl_lock);
@@ -2978,7 +3126,7 @@ void nw_awdl_bridge_step(void) {
       }
 
       /* Drain bounded outgoing AWDL Data queue (encap -> raw 802.11 TX). */
-      if (slot_freq != 0u && target_freq == slot_freq) {
+      if (tx_slot_freq != 0u && target_freq == tx_slot_freq) {
         for (unsigned n = 0; n < 16u; n++) {
           uint64_t step_ms = lx_now_ms();
           uint64_t step_us = lx_now_ns() / 1000ULL;
@@ -3034,7 +3182,7 @@ void nw_awdl_bridge_step(void) {
                        (rt->af_tx_slots[rt->af_tx_head].freq_mhz == 0u ||
                         rt->af_tx_slots[rt->af_tx_head].freq_mhz == target_freq);
         bool more_data = false;
-        if (slot_freq != 0u && target_freq == slot_freq && !awdl_tx_inflight_full_locked(rt, rearm_us)) {
+        if (tx_slot_freq != 0u && target_freq == tx_slot_freq && !awdl_tx_inflight_full_locked(rt, rearm_us)) {
           for (uint32_t i = 0; i < rt->tx_count; i++) {
             uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
             if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, rearm_us)) {
@@ -3075,14 +3223,38 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
   bool hwdp_active = rt->hwdp_active;
   bool has_tx_queued = rt->tx_count > 0u;
   uint64_t gap_until = rt->offchan_gap_until_ms;
+  uint64_t breath_until = rt->hwdp_coex_breath_until_ms;
   bool enabled = rt->proto.enabled;
+  uint32_t pre_wait = UINT32_MAX;
+  if (enabled && !hwdp_active) {
+    uint64_t now_us = now_ms * 1000ULL;
+    uint8_t s = nw_awdl_proto_slot_at(&rt->proto, now_us);
+    uint32_t sf = nw_awdl_proto_slot_freq_mhz(&rt->proto, s, now_ms);
+    if (sf == 0u) {
+      uint32_t nsf = nw_awdl_proto_slot_freq_mhz(&rt->proto, (uint8_t)((s + 1u) % NW_AWDL_CHANSEQ_LEN), now_ms);
+      if (nsf != 0u) {
+        uint32_t srem = nw_awdl_proto_slot_remaining_ms(&rt->proto, now_us);
+        uint32_t lead = awdl_prelaunch_lead_ms(rt);
+        if (rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz == nsf && srem > 0u) {
+          pre_wait = srem;
+        } else if (!rt->hw_roc_active && lead > 0u && srem > lead) {
+          pre_wait = srem - lead;
+        }
+      }
+    }
+  }
   lx_shared_spin_unlock(&g_awdl_lock);
   if (rx_or_ctrl) return 0u;
-  if (tx_kick && (hwdp_active || gap_until == 0u || now_ms >= gap_until)) return 0u;
+  bool in_breath = (breath_until > now_ms);
+  if (!in_breath && tx_kick && (hwdp_active || gap_until == 0u || now_ms >= gap_until)) return 0u;
   if (!enabled) return maximum;
   unsigned wait = NW_AWDL_SLOT_MS < maximum ? NW_AWDL_SLOT_MS : maximum;
   if (hwdp_active && has_tx_queued && wait > 2u) wait = 2u;
-  if (gap_until > now_ms) {
+  if (!in_breath && pre_wait < wait) wait = pre_wait > 0u ? pre_wait : 1u;
+  if (in_breath) {
+    uint64_t rem = breath_until - now_ms;
+    if (rem < wait) wait = (unsigned)rem;
+  } else if (gap_until > now_ms) {
     uint64_t rem = gap_until - now_ms;
     if (rem < wait) wait = (unsigned)rem;
   }
@@ -3221,7 +3393,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
     uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
     if (rt->hwdp_active || dp_mode_now == 4u) {
       /* 仅刷新按需 HWDP 保活（在 5745 社交信道完成握手与 ADDBA），绝不抢跑触发 xfer_lock 切离 5745！ */
-      rt->hwdp_coex_hold_until_ms = tx_enq_ms + 8000ULL;
+      rt->hwdp_coex_hold_until_ms = tx_enq_ms + awdl_hwdp_coex_hold_ms_locked(rt);
     }
   }
   struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];

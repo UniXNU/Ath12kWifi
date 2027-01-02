@@ -77,9 +77,10 @@ static struct nw_roc_engine p2p_roc;
 static enum nw_roc_end_reason p2p_preempt_reason;
 #define NW_STA_ACTIVITY_WINDOW_MS    250u
 #define NW_STA_ACTIVITY_HOLD_MS      1000u
+#define NW_STA_BULK_HOLD_MS          3000u
 #define NW_STA_INTERACTIVE_THRESHOLD 2u
 #define NW_STA_ACTIVITY_THRESHOLD    16u
-#define NW_STA_BULK_THRESHOLD        500u
+#define NW_STA_BULK_THRESHOLD        200u
 static u64 sta_tx_frames;
 static u64 sta_activity_window_ms;
 static u64 sta_activity_sample_frames;
@@ -142,7 +143,7 @@ static void sync_p2p_coex_locked(void) {
     if (delta >= NW_STA_ACTIVITY_THRESHOLD)
       sta_high_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
     if (delta >= NW_STA_BULK_THRESHOLD)
-      sta_bulk_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
+      sta_bulk_throughput_until_ms = now_ms + NW_STA_BULK_HOLD_MS;
     if (sta_activity_window_ms == 0 || now_ms < sta_activity_window_ms ||
         now_ms - sta_activity_window_ms >= NW_STA_ACTIVITY_WINDOW_MS) {
       sta_activity_window_ms = now_ms;
